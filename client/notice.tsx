@@ -7,7 +7,9 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { parseActivityNotice } from "./activity-notice.ts";
-import { parseCompression, parseTrailingCompression, type CompressionNotice } from "./compression.ts";
+import {
+  parseCompression, parseCompressionBeforeMarkdown, parseTrailingCompression, type CompressionNotice,
+} from "./compression.ts";
 import { parseFailureNotice } from "./failure-notice.ts";
 import { messages } from "./messages.ts";
 import { parseOverviewNotice } from "./overview-notice.ts";
@@ -31,7 +33,9 @@ export const OVERVIEW_NOTICE_VERSION = 1;
 export const transformAcpNotice: PluginTimelineTransformerContribution<"assistant_message">["transform"] = ({
   item,
 }) => {
-  const compression = parseCompression(item.text) ?? parseTrailingCompression(item.text);
+  const compression = parseCompression(item.text)
+    ?? parseTrailingCompression(item.text)
+    ?? parseCompressionBeforeMarkdown(item.text);
   if (compression) {
     return {
       items: [{
@@ -117,6 +121,7 @@ export function NoticeShell({
   summary,
   hint = "",
   warningText = "",
+  singleLine = false,
   headerLabel,
   raw,
   defaultExpanded = false,
@@ -132,6 +137,7 @@ export function NoticeShell({
   summary: ReactNode;
   hint?: string;
   warningText?: string;
+  singleLine?: boolean;
   headerLabel: string;
   raw: string;
   defaultExpanded?: boolean;
@@ -194,6 +200,7 @@ export function NoticeShell({
           </View>
         </View>
         <Text
+          numberOfLines={singleLine ? 1 : undefined}
           style={[
             styles.summary,
             {
@@ -568,11 +575,12 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
       }}
     />
   );
-  if (!data.leadingMarkdown) return card;
+  if (!data.leadingMarkdown && !data.trailingMarkdown) return card;
   return (
     <>
-      <Markdown>{data.leadingMarkdown}</Markdown>
+      {data.leadingMarkdown && <Markdown>{data.leadingMarkdown}</Markdown>}
       {card}
+      {data.trailingMarkdown && <Markdown>{data.trailingMarkdown}</Markdown>}
     </>
   );
 }

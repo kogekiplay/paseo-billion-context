@@ -39,6 +39,58 @@ COMPRESSED BLOCKS
   No compressed blocks.
 [/acp-status]`;
 
+const pathsNotice = (requests: number | string, paths: number | string, top: string) =>
+  `UNRECOGNIZED PATHS (instance-level): ${requests} request(s) to ${paths} path(s) matched no known protocol `
+  + "(/chat/completions, /llm_raw_chat, /v1/messages, /responses, …) since instance start — "
+  + `they were relayed byte-for-byte and CANNOT be compressed (${top}). `
+  + "If you expected compression here, that endpoint's path is not in bili's protocol table. "
+  + "Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
+const withPaths = (overview: string, notice: string) => overview.replace("\n[/acp-status]", `\n\n${notice}\n[/acp-status]`);
+const tenPaths = Array.from({ length: 10 }, (_, index) => `/demo/${index}×2`).join(", ");
+
+test("keeps instance totals and raw text without copying the listed paths into overview details", () => {
+  for (const [base, requests, paths, top] of [
+    [empty, 3, 1, "/bili/http://<host>:1234/demo/api/foo×3"],
+    [sample, 5, 3, "/bili/https://<private-host>/a%20b×3, /demo/v1:send×1, /×1"],
+    [sample, 20, 10, tenPaths],
+    [empty, 23, 12, tenPaths],
+    [empty, 24, 12, tenPaths],
+  ] as const) {
+    const raw = withPaths(base, pathsNotice(requests, paths, top)).replaceAll("\n", "\r\n") + "\r\n";
+    const parsed = parseOverviewNotice(raw);
+    assert.deepEqual(parsed, { ...parseOverviewNotice(base), raw, unrecognizedPaths: { requests, paths } });
+    assert.deepEqual(overviewNoticeSchema.parse(parsed), parsed);
+  }
+});
+
+test("rejects incomplete, repeated, misplaced and unknown instance diagnostics", () => {
+  const valid = pathsNotice(1, 1, "/demo×1");
+  for (const notice of [
+    valid.slice(0, -1), valid + " Warning", valid.replace("no known", "unknown"),
+    valid.replace("byte-for-byte", "without inspection"), valid.replace("…", "..."),
+    valid.replace("instance-level", "session-level"), valid.replace("/__bili/stats", "/other"),
+    valid + "\n\n" + valid, valid + "\n\nURGENT", "UNKNOWN\n\n" + valid,
+    valid.replace("/demo", "/demo\nwarning"), valid.replace("/demo", "/demo warning"),
+  ]) assert.equal(parseOverviewNotice(withPaths(sample, notice)), undefined, notice);
+  assert.equal(parseOverviewNotice(sample.replace("PCK SELF", valid + "\n\nPCK SELF")), undefined);
+});
+
+test("requires unique paths, descending positive counts and feasible top-ten totals", () => {
+  for (const [requests, paths, top] of [
+    [0, 1, "/a×1"], [1, 0, ""], [1, 2, "/a×1, /b×1"], [2, 1, "/a×1"],
+    [2, 2, "/a×2"], [2, 2, "/a×1, /a×1"], [3, 2, "/a×1, /b×2"],
+    [1, 1, "a×1"], [1, 1, "/a×01"], [1, 1, "/a×0"], [1, 1, "/a×1×1"],
+    [1, 1, "/a×1, "], [1, 1, "/a?query×1"], [1, 1, "/a×1\t"], [1, 1, "/a×1, /b×1"],
+    ["01", 1, "/a×1"], [1, "01", "/a×1"], [1, "1.0", "/a×1"], [1, 1, "/a×1.0"],
+    [9007199254740992, 1, "/a×9007199254740992"], [1, 1, "/a×" + "1".repeat(100_000)],
+    [19, 10, tenPaths], [21, 10, tenPaths], [21, 12, tenPaths], [25, 12, tenPaths],
+    [22, 11, tenPaths + ", /more×2"], [22, 11, tenPaths.slice(0, tenPaths.lastIndexOf(", "))],
+  ] as const) assert.equal(parseOverviewNotice(withPaths(empty, pathsNotice(requests, paths, top))), undefined, top.slice(0, 120));
+  for (const unrecognizedPaths of [{ requests: 0, paths: 1 }, { requests: 1, paths: 2 }, { requests: 2, paths: -1 }]) {
+    assert.equal(overviewNoticeSchema.safeParse({ ...parseOverviewNotice(empty), unrecognizedPaths }).success, false);
+  }
+});
+
 test("accepts zero blocks without inventing billing, analysis, ranges or other absent fields", () => {
   assert.deepEqual(parseOverviewNotice(empty), {
     raw: empty,

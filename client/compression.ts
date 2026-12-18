@@ -10,6 +10,7 @@ const skippedRange = z.discriminatedUnion("reason", [
 export const compressionSchema = z.object({
   raw: z.string(),
   leadingMarkdown: z.string().optional(),
+  trailingMarkdown: z.string().optional(),
   ranges: z.array(z.string()).min(1),
   blocks: z.int().positive(),
   tokens: z.int().nonnegative(),
@@ -153,6 +154,15 @@ const otherNotice = /\[acp(?:-status)?\]|⚠ INVALID_ARGUMENT|❌|^[ \t]*(?:erro
 const codeOrQuote = /```|~~~|^[ \t]*>|^[ \t]*[`"'“‘「『]{1,2}[ \t]*$|<(?:pre|code|blockquote)\b|<!--/im;
 const exampleLeadIn = /(?:[:：]|\b(?:examples?|samples?|quotes?)(?: output| receipt)?|(?:示例|例如|样例|引用|比如)(?:输出|如下)?)[\s*_`#~.。-]*$/i;
 
+// Require some prose outside indented code and Markdown separators.
+const prose = /^ {0,3}(?=\S).*[\p{L}\p{N}]/mu;
+
+function safeLeadIn(text: string): boolean {
+  // Leave multiple notices, code samples and possible lazy quote continuations
+  // to Paseo. Do not guess where an example ends in streamed Markdown.
+  return prose.test(text) && !otherNotice.test(text) && !codeOrQuote.test(text) && !exampleLeadIn.test(text);
+}
+
 // Paseo can append a receipt directly to Markdown. Only consider column zero
 // of the last nonblank line, before parseCompression trims standalone padding.
 export function parseTrailingCompression(text: string): CompressionNotice | undefined {
@@ -162,10 +172,29 @@ export function parseTrailingCompression(text: string): CompressionNotice | unde
   if (!receipt?.foldedAt || receipt.hasOtherWarnings) return;
 
   const leadingMarkdown = text.slice(0, start);
-  // Require some prose outside indented code and Markdown separators.
-  if (!/^ {0,3}(?=\S).*[\p{L}\p{N}]/mu.test(leadingMarkdown)) return;
-  // Leave multiple notices, code samples and possible lazy quote continuations
-  // to Paseo. Do not guess where an example ends in streamed Markdown.
-  if (otherNotice.test(leadingMarkdown) || codeOrQuote.test(leadingMarkdown) || exampleLeadIn.test(leadingMarkdown)) return;
+  if (!safeLeadIn(leadingMarkdown)) return;
   return { ...receipt, leadingMarkdown };
+}
+
+// A blank line separates a receipt from following prose. A single newline
+// could introduce a diagnostic continuation instead. Keep CRLFs in the slices.
+const beforeMarkdown = /^📦 \[ACP\] Compressed .+(?=\r?\n\r?\n)/m;
+const possibleExample = /\b(?:examples?|samples?|quotes?|receipts?)\b(?!\.\w)|示例|样例|例如|比如|引用|回执/i;
+const possibleWarning = /📦|⚠|^[ \t]*(?:warnings?|warn|警告)[:：]/im;
+
+export function parseCompressionBeforeMarkdown(text: string): CompressionNotice | undefined {
+  const line = beforeMarkdown.exec(text);
+  if (!line || !timestamp.test(line[0])) return;
+  const prefix = text.slice(0, line.index);
+  const leadingMarkdown = /^(?:\r?\n)*$/.test(prefix) ? "" : prefix;
+  // Inside a reply, only take a standalone paragraph with a clear lead-in.
+  if (leadingMarkdown && (!/\r?\n\r?\n$/.test(prefix) || !safeLeadIn(prefix)
+    || possibleExample.test(prefix) || possibleWarning.test(prefix))) return;
+
+  const end = line.index + line[0].length;
+  const trailingMarkdown = text.slice(end);
+  if (!prose.test(trailingMarkdown) || otherNotice.test(trailingMarkdown) || possibleWarning.test(trailingMarkdown)) return;
+  const receipt = parseCompression(text.slice(leadingMarkdown.length, end));
+  if (!receipt?.foldedAt || receipt.hasOtherWarnings) return;
+  return { ...receipt, ...(leadingMarkdown && { leadingMarkdown }), trailingMarkdown };
 }

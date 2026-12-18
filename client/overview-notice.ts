@@ -34,6 +34,10 @@ export const overviewNoticeSchema = z.object({
   }).optional(),
   storage: z.string().optional(),
   pckOff: z.boolean(),
+  unrecognizedPaths: z.object({
+    requests: z.int().positive(),
+    paths: z.int().positive(),
+  }).refine(({ requests, paths }) => requests >= paths).optional(),
 });
 
 export type OverviewNotice = z.infer<typeof overviewNoticeSchema>;
@@ -150,6 +154,38 @@ const storageModes = new Map([
 ]);
 const pckNotice = `PCK SELF-STAMPING OFF BY DEFAULT (instance-level, #5079): bili no longer adds OpenAI's prompt_cache_key to requests on its own. If your upstream routes prefix cache by this key (relays such as workbuddy panel/hub, account pools), turn it back on: set "promptCache": {"routing": "auto"} in billion-context.json or use the web UI switch (or ACP_PROMPT_CACHE_ROUTING=auto) — otherwise traffic may route randomly and miss the prefix cache. Direct official-API users can ignore this.`;
 
+const pathsHeader = /^UNRECOGNIZED PATHS \(instance-level\): ([1-9]\d{0,15}) request\(s\) to ([1-9]\d{0,15}) path\(s\) matched no known protocol \(\/chat\/completions, \/llm_raw_chat, \/v1\/messages, \/responses, …\) since instance start — they were relayed byte-for-byte and CANNOT be compressed \(/;
+const pathsFooter = "). If you expected compression here, that endpoint's path is not in bili's protocol table. Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
+// Bili strips queries and may mask a host embedded in the proxy path.
+const pathEntry = /^(\/(?:[A-Za-z0-9._~!$&'()*+;=:@/-]|%[\da-fA-F]{2}|<(?:private-)?host>)*)×([1-9]\d{0,15})$/;
+
+function parseUnrecognizedPaths(section: string): OverviewNotice["unrecognizedPaths"] {
+  const header = pathsHeader.exec(section);
+  if (!header || !section.endsWith(pathsFooter)) return;
+  const requests = Number(header[1]);
+  const paths = Number(header[2]);
+  const entries = section.slice(header[0].length, -pathsFooter.length).split(", ", 11);
+  if (entries.length !== Math.min(paths, 10)) return;
+
+  const seen = new Set<string>();
+  let remaining = requests;
+  let previous = requests;
+  for (const entry of entries) {
+    const match = pathEntry.exec(entry);
+    if (!match || seen.has(match[1])) return;
+    seen.add(match[1]);
+    const hits = Number(match[2]);
+    if (hits > previous) return;
+    previous = hits;
+    remaining -= hits;
+  }
+  // Only the ten busiest paths are printed. Each hidden path has at least
+  // one request and at most as many as the last visible path.
+  const hidden = paths - entries.length;
+  if (remaining < hidden || remaining > hidden * previous) return;
+  return { requests, paths };
+}
+
 export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (!text.includes("[acp-status]") || !text.includes("CONTEXT BREAKDOWN")) return;
   const body = text.replaceAll("\r\n", "\n").trimEnd();
@@ -207,6 +243,10 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (parts[0] === pckNotice) {
     notice.pckOff = true;
     parts.shift();
+  }
+  if (parts[0]?.startsWith("UNRECOGNIZED PATHS")) {
+    notice.unrecognizedPaths = parseUnrecognizedPaths(parts.shift()!);
+    if (!notice.unrecognizedPaths) return;
   }
   if (parts.length) return;
   return overviewNoticeSchema.safeParse(notice).data;

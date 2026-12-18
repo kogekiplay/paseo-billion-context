@@ -483,6 +483,152 @@ test("mixed Markdown keeps quoted, fenced, inline, partial and non-final receipt
   }
 });
 
+const demoPath = "/bili/http://<host>:1234/demo/v1/example";
+const pathsWarning = "UNRECOGNIZED PATHS (instance-level): 4 request(s) to 1 path(s) matched no known protocol "
+  + "(/chat/completions, /llm_raw_chat, /v1/messages, /responses, …) since instance start — "
+  + `they were relayed byte-for-byte and CANNOT be compressed (${demoPath}×4). `
+  + "If you expected compression here, that endpoint's path is not in bili's protocol table. "
+  + "Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
+const zeroOverview = `[acp-status]
+CONTEXT BREAKDOWN
+  842 tool (84%) | 160 text (16%) | 0 summaries (0%)
+
+COMPRESSED BLOCKS
+  No compressed blocks.
+
+BILLED INPUT (upstream usage): 1002 tok · est-view total 1002 tok · ratio 1.0×
+
+${sampleOverview.slice(sampleOverview.indexOf("PCK SELF-STAMPING"), sampleOverview.indexOf("\n[/acp-status]"))}
+
+${pathsWarning}
+[/acp-status]`;
+const firstReceipt = "\n📦 [ACP] Compressed m95120–m95141, m95152–m95168 → 2 block(s), ~29374 tokens saved.] folded at 2034-02-15 08:42:36";
+const followingBody = "\n\n**Orbit lab** runs `orbit` with [notes](https://example.invalid/orbit).\n\n- Saturn\n- Neptune\n";
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const locale of ["zh-CN", "en"]) {
+    const en = locale === "en";
+    const compact = phase === "streaming";
+    const ending = (text: string) => en ? text.replaceAll("\n", "\r\n") : text;
+    const label = `${phase}, ${locale}, ${compact ? "compact" : "wide"}`;
+
+    test(`zero-block overview warns about unrecognized paths without disclosing them (${label})`, async t => {
+      const { transformer, findRenderer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const raw = ending(zeroOverview);
+      const result = run({ item: { type: "assistant_message", text: raw }, phase });
+      assert.ok(result);
+      assert.equal(result.items.length, 1);
+      const [item] = result.items;
+      assert.equal(item.type, "plugin");
+      assert.equal(item.kind, "overview-notice");
+      assert.equal(item.version, 1);
+      const data = findRenderer(item.kind, item.version).schema.parse(item.data) as OverviewNotice & {
+        unrecognizedPaths?: { requests: number; paths: number };
+      };
+      assert.equal(data.raw, raw);
+      assert.equal(data.blocks.total, 0);
+      assert.equal(data.pckOff, true);
+      assert.deepEqual(data.unrecognizedPaths, { requests: 4, paths: 1 });
+      const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, findRenderer });
+      const warning = en ? /unrecognized paths?/i : /未识别.{0,3}路径/;
+      const concealed = () => {
+        assert.doesNotMatch(view.text(), /demo\/v1|<host>|UNRECOGNIZED PATHS \(instance-level\)/);
+        for (const button of view.buttons()) assert.ok(!button.props.accessibilityLabel.includes(demoPath));
+      };
+      const title = view.text();
+      assert.match(title, warning);
+      assert.match(view.buttons()[0].props.accessibilityLabel, warning);
+      assert.equal(view.buttons()[0].props["aria-expanded"], false);
+      concealed();
+      await view.pressButton(0);
+      assert.equal(view.buttons()[1].props["aria-expanded"], false);
+      concealed();
+      const detail = view.text().slice(title.length);
+      assert.match(detail, en ? /instance/i : /实例/);
+      assert.match(detail, en ? /relay|pass(?:ed)?[ -]?through|forward/i : /透传|转发/);
+      assert.match(detail, en ? /uncompressed|without compression|not compressed/i : /未压缩|未经压缩|不压缩|没有压缩/);
+      assert.match(detail, en ? /4 requests?/i : /4\s*(?:个|次|条)?请求/);
+      assert.match(detail, en ? /1 (?:unrecognized )?paths?/i : /1\s*(?:个|条)?(?:未识别的?)?路径/);
+      await view.pressButton(1);
+      assert.equal(view.buttons()[1].props["aria-expanded"], true);
+      assert.equal(view.tree.root.findAll(n => n.props.selectable && n.props.children === raw).length, 1);
+      assert.equal(view.text().split(demoPath).length, 2);
+      await view.pressButton(1);
+      concealed();
+      await view.pressButton(0);
+      assert.equal(view.text(), title);
+    });
+
+    test(`leading compression receipt keeps following Markdown outside the disclosure (${label})`, async t => {
+      const { transformer, findRenderer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const raw = ending(firstReceipt);
+      const trailing = ending(followingBody);
+      const text = raw + trailing;
+      const result = run({ item: { type: "assistant_message", text }, phase });
+      assert.ok(result);
+      assert.equal(result.items.length, 1);
+      const [item] = result.items;
+      assert.equal(item.type, "plugin");
+      assert.equal(item.kind, "compression-notice");
+      assert.equal(item.version, 1);
+      const data = findRenderer(item.kind, item.version).schema.parse(item.data) as {
+        raw: string; leadingMarkdown?: string; trailingMarkdown?: string; ranges: string[];
+      };
+      assert.equal(data.leadingMarkdown, undefined);
+      assert.equal(data.raw, raw);
+      assert.equal(data.trailingMarkdown, trailing);
+      assert.equal(data.raw + data.trailingMarkdown, text);
+      assert.deepEqual(data.ranges, ["m95120–m95141", "m95152–m95168"]);
+      const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, findRenderer });
+      const check = (expanded: boolean, original: boolean) => {
+        const markdown = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+        assert.deepEqual(markdown.map(n => n.props.children), [trailing]);
+        assert.ok(view.text().endsWith(trailing));
+        assert.equal(view.text().split("Orbit lab").length, 2);
+        const [header, toggle] = view.buttons();
+        assert.equal(header.props["aria-expanded"], expanded);
+        assert.equal(header.parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+        if (expanded) assert.equal(toggle.props["aria-expanded"], original);
+        else assert.equal(toggle, undefined);
+        assert.equal(view.text().split(raw.trim()).length, original ? 2 : 1);
+        for (const part of [...data.ranges, "2034-02-15 08:42:36"]) {
+          assert.equal(view.text().split(part).length - 1, Number(expanded) + Number(original));
+        }
+      };
+      const title = en ? "Compressed 2 blocks · ~29,374 tokens saved" : "已压缩 2 块 · 约省 29,374 个 token";
+      assert.equal(view.text(), title + trailing);
+      check(false, false);
+      await view.pressButton(0);
+      check(true, false);
+      await view.pressButton(1);
+      check(true, true);
+      assert.equal(view.tree.root.findAll(n => n.props.selectable && n.props.children === raw.trim()).length, 1);
+      await view.pressButton(1);
+      check(true, false);
+      await view.pressButton(0);
+      check(false, false);
+    });
+  }
+
+  test(`unknown overview sections and ambiguous leading receipts stay ordinary Markdown (${phase})`, t => {
+    const { transformer } = mountClient(t);
+    const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+    for (const text of [
+      zeroOverview.replace(pathsWarning, pathsWarning + "\n\nUNKNOWN WARNING"),
+      zeroOverview.replace(pathsWarning, "Unknown diagnostic\n\n" + pathsWarning),
+      zeroOverview.replace("relayed byte-for-byte", "silently changed"),
+      "Inline " + firstReceipt.trim() + followingBody,
+      firstReceipt.replace("Compressed", "Simulated") + followingBody,
+      firstReceipt.slice(0, -4) + followingBody,
+      firstReceipt + "\n" + firstReceipt + followingBody,
+      firstReceipt + followingBody + syntheticReceipt + "\n",
+      "Garden" + firstReceipt + "\nOrchard",
+    ]) assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
+  });
+}
+
 test("zh-CN notice starts collapsed, expands ranges/time/ordered media counts, and toggles plain raw text", async (t) => {
   const view = await renderNotice(t, SAMPLE_WITH_MEDIA, "zh-CN", "streaming");
 

@@ -2,6 +2,8 @@
 
 [English](install-bili.md)
 
+> **已有会话？切换前先核对会话目录。** 即使版本号相同，换版也可能让旧会话读不到压缩状态。全新安装无需迁移，核对版本后可跳到「启动、检查与切回」。
+
 [kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-1) 是基于上游 v0.1.219 的可选社区版。它引入了[上游 PR #7915](https://github.com/ranxianglei/billion-context/pull/7915) 的 Gemini 回合完整性修复。对于历史中已被拆分的 Gemini 并行工具调用批次，仅在能核验原始批次时尝试恢复。它还处理 Codex WebSocket 的 `response.interrupt` 竞态，无法消除所有签名或中断错误。
 
 在 **Paseo daemon 主机**上使用 Node.js 22.18+ 和 npm。以下命令使用 [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-1) 中的预构建包。无需安装 Git 源码或更改全局命令。
@@ -44,6 +46,68 @@ Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次�
 
 ## 核验、启用与切回
 
-1. 核对 `--version` 首行。兼容版应显示 `0.1.219 (12804e50)`，原版为 `0.1.219 (9c4e7d4b)`。若兼容版指纹不符，请勿切换。
-2. 记下原「bili 程序」值和端口。等所有使用共享代理的会话结束当前轮，在 `/bili` 停止托管代理并确认退出。在 **设置 → 插件 → Billion Context → bili 程序** 填入最后一行打印的绝对路径，不加引号、`node` 或参数。保存后按需启动，确认端口和健康状态，再重开受影响的会话。
-3. 插件以 `--no-auto-update` 启动托管代理。升级时将新版装到另一目录，再按上述步骤切换。切回原版时恢复原路径或 `bili`，保留会话数据。不要让两个代理同时写入同一会话。
+核对 `--version` 首行。兼容版应显示 `0.1.219 (12804e50)`，原版为 `0.1.219 (9c4e7d4b)`。若兼容版指纹不符，请勿切换。
+### 切换前核对数据目录
+
+macOS、Linux 和 Windows 均以 `XDG_DATA_HOME` 为数据根目录。未设置时，使用运行 Paseo daemon 的用户主目录下的 `.local/share`。Windows 上的安装位置不决定数据位置。
+
+| 构建 | 数据通道 | 默认会话目录（相对数据根目录） |
+|---|---|---|
+| 上游 v0.1.219（`9c4e7d4b`） | `main` | `billion-context/sessions` |
+| 社区版 paseo-0.1.219-1（`12804e50`） | `dev` | `billion-context-dev/sessions` |
+
+优先级从高到低为 `BILI_SESSIONS_DIR`、bili 配置中的 `sessions.dir`、上表默认值。托管进程继承 daemon 的环境，终端临时设置不会改变已运行的 daemon。核对主机、运行用户、程序路径、端口和监听 PID，确认该实例实际打开的 `index.db`。记录原配置、一个旧会话的压缩块数和近期请求转发量。
+
+### 备份与接续
+
+1. 等共享代理上的请求结束，在 `/bili` 停止托管代理，确认旧进程退出、端口释放且没有其他实例写库。备份配置和整个会话目录，保留同一时点的 `index.db`、`index.db-wal`、`index.db-shm`（若存在）及其他文件。不要单独复制运行中的主库或混用不同快照的 WAL。
+2. 用上面安装的程序为每个已有库分别运行下方命令，输入已核实的会话目录绝对路径。命令只为备份进程指定目录。`bili storage backup` 通过 SQLite `VACUUM INTO` 生成包含已提交 WAL 数据的一致快照，并执行 `quick_check`。会话目录下的 `backups` 默认只保留最近 3 份，示例保留 5 份，超出会删除旧快照。先将需长期保留的备份另存到受限目录，确认备份成功再继续。
+
+macOS / Linux
+
+```sh
+printf 'Sessions directory: '
+IFS= read -r sessions
+case "$sessions" in
+  /*) if test -f "$sessions/index.db"; then
+        BILI_SESSIONS_DIR="$sessions" "$bin" storage backup --keep 5
+      else
+        printf 'Missing index.db\n' >&2
+      fi ;;
+  *) printf 'Absolute path required\n' >&2 ;;
+esac
+```
+
+Windows PowerShell
+
+```powershell
+$sessions = Read-Host 'Sessions directory'
+if ($sessions -notmatch '^[A-Za-z]:[\\/]' -or !(Test-Path -LiteralPath (Join-Path $sessions 'index.db') -PathType Leaf)) { throw 'Check the absolute sessions path' }
+$prior = $env:BILI_SESSIONS_DIR
+try {
+  $env:BILI_SESSIONS_DIR = $sessions
+  node "$bin" storage backup --keep 5
+  if ($LASTEXITCODE -ne 0) { throw 'Backup failed' }
+} finally {
+  if ($null -eq $prior) { Remove-Item Env:BILI_SESSIONS_DIR -ErrorAction SilentlyContinue }
+  else { $env:BILI_SESSIONS_DIR = $prior }
+}
+```
+
+**两边已有数据时先停在这里。** 分别保留一致备份和原目录。不要整库覆盖、拼接压缩块编号或清空历史。先在副本上按会话核验并合并，确认新增历史和其他会话未丢失；无法确认时请寻求帮助。
+
+只有原目录有历史时，让新版继续使用该目录。若 daemon 已通过环境变量指定正确路径，保持不变。否则在实际使用的 bili 配置中合并以下字段，保留其他设置。默认配置为 `XDG_CONFIG_HOME` 下的 `billion-context/billion-context.json`，未设置时以用户主目录下的 `.config` 为根。若指定了 `BILI_CONFIG_FILE`，核对其指向的文件。
+
+将示例替换成会话目录的完整绝对路径，不含文件名，不使用主目录缩写或变量。Windows 示例为 `D:/BiliData/sessions`。
+
+```json
+{"sessions":{"dir":"/srv/bili-data/sessions"}}
+```
+
+### 启动、检查与切回
+
+在 **设置 → 插件 → Billion Context → bili 程序** 填入安装命令打印的绝对路径，不加引号、`node` 或参数。保存后按需启动，确认同端口只有一个预期实例，检查健康、版本和实际库路径。托管启动使用 `--no-auto-update`。
+
+重开旧会话，在下一次正常使用时对照压缩块数和转发量。若原有压缩块突然变为 0、请求异常膨胀、出现 `context_length_exceeded` 或反复重连，先暂停重试，复核目录和实例。健康检查和版本号无法证明状态已接续。
+
+切回时先等请求结束，停止代理并确认退出，备份新增数据，再恢复原程序路径、原会话目录及相应环境或配置。启动单个实例并重复上述检查。不要用旧快照覆盖新增历史。

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compressionSchema, parseCompression, parseTrailingCompression, type CompressionNotice } from "../client/compression.ts";
+import {
+  compressionSchema, parseCompression, parseCompressionBeforeMarkdown, parseTrailingCompression, type CompressionNotice,
+} from "../client/compression.ts";
 
 const time = "2000-02-29 01:02:03";
 const stamp = `] folded at ${time}`;
@@ -68,6 +70,60 @@ test("splits only a final stamped receipt and preserves both slices through the 
       assert.deepEqual(parsed, { ...parseCompression(raw), leadingMarkdown });
       assert.equal(parsed.leadingMarkdown + parsed.raw, text);
     }
+  }
+});
+
+const pair = "📦 [ACP] Compressed m00001–m00009, m00010–m00019 → 2 block(s), ~500 tokens saved.";
+const afterReceipt = [
+  "", "", "## Garden notes  ", "", "Run `water` at [dawn](https://example.invalid).", "",
+  "- *Iris*", "- Mint\t", "", "```ts", "const plant = 'mint';", "```", "",
+].join("\n");
+
+test("keeps the first stamped line with its leading newlines and all following Markdown verbatim", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const trailingMarkdown = afterReceipt.replaceAll("\n", newline);
+    for (const raw of [pair + stamp, newline + pair + stamp, newline.repeat(2) + success + " " + media(2) + stamp]) {
+      const text = raw + trailingMarkdown;
+      assert.equal(parseCompression(text), undefined);
+      assert.equal(parseTrailingCompression(text), undefined);
+      const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+      assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+      assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+    }
+  }
+});
+
+test("isolates a single stamped paragraph between two Markdown sections without trimming either", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const leadingMarkdown = "[Garden](https://example.invalid) is **ready**.  " + newline.repeat(2);
+    const raw = pair + stamp;
+    const trailingMarkdown = afterReceipt.replaceAll("\n", newline);
+    const text = leadingMarkdown + raw + trailingMarkdown;
+    const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+    assert.deepEqual(parsed, { ...parseCompression(raw), leadingMarkdown, trailingMarkdown });
+    assert.equal(parsed.leadingMarkdown + parsed.raw + parsed.trailingMarkdown, text);
+  }
+});
+
+test("leaves ambiguous Markdown, incomplete lines, warnings and multiple receipts intact", () => {
+  const receipt = pair + stamp;
+  for (let i = 0; i < receipt.length; i++) {
+    assert.equal(parseCompressionBeforeMarkdown("\n" + receipt.slice(0, i) + afterReceipt), undefined, String(i));
+  }
+  for (const prefix of [
+    "Inline ", "\n ", "    ", "> ", "- ", "Garden\n", "Example:\n\n", "示例如下\n\n",
+    "An example of a receipt.\n\n", "请看下面的压缩回执示例。\n\n", "Garden\n\n    ",
+    "Garden\n```txt\n\n", "~~~\r\n\r\n", "Garden <pre>\n\n", "> Quote\n\n", "Errors: partial\n\n",
+    "❌ [ACP] Compression FAILED\n\n", "[acp-status]\n\n", receipt + "\n\n",
+  ]) assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + afterReceipt), undefined, prefix);
+  for (const line of [
+    pair, pair + " " + media(1), pair + " Unknown warning." + stamp, pair + " " + media(1) + "; Unknown." + stamp,
+    receipt + " extra", receipt + "Z", receipt + stamp, receipt.replace("2000", "2001"),
+    receipt + "\nextra", receipt + "\n\n⚠ Warning", receipt + afterReceipt + receipt,
+    receipt + "\n\n```\n" + receipt + "\n```", receipt + "\n\n📦 [ACP] Compre",
+  ]) assert.equal(parseCompressionBeforeMarkdown("\n" + line + afterReceipt), undefined, line);
+  for (const ending of ["", "\n", "\n\n", "\r\n\r\n \t", "\nGarden", "\n\n```"]) {
+    assert.equal(parseCompressionBeforeMarkdown(receipt + ending), undefined);
   }
 });
 

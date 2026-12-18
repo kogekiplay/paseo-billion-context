@@ -131,9 +131,20 @@ function OverviewDetails({
   const hasActiveNudge = data.nudge === "active";
   const hasProcess = processParts.length > 0 || hasActiveNudge;
   const hostVersion = shortHost(data.surface);
+  const traffic = data.unrecognizedPaths;
 
   return (
     <>
+      {traffic && (
+        <View style={[styles.note, { borderLeftColor: colors.statusWarning }]}>
+          <Text style={[noticeStyles.note, styles.wrapText, textStyle]}>
+            {t("overviewPathsNote", {
+              requests: t("overviewRequests", { count: traffic.requests, countLabel: formatNumber(traffic.requests) }),
+              paths: t("overviewPaths", { count: traffic.paths, countLabel: formatNumber(traffic.paths) }),
+            })}
+          </Text>
+        </View>
+      )}
       {data.billed && (
         <View style={styles.section}>
           <MetaLine
@@ -335,7 +346,7 @@ function OverviewDetails({
       )}
 
       {data.pckOff && (
-        <View style={[styles.pckNote, { borderLeftColor: colors.border }]}>
+        <View style={[styles.note, { borderLeftColor: colors.border }]}>
           <Text style={[noticeStyles.note, styles.wrapText, mutedStyle]}>{t("overviewPckNote")}</Text>
         </View>
       )}
@@ -361,20 +372,31 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     ? t("overviewRangesShort", { count: data.ranges.total, countLabel: formatNumber(data.ranges.total) })
     : "";
 
-  const primarySummary = [t("overviewTitle"), inputPart].filter(Boolean).join(" · ");
-  const secondaryHint = [blocksPart, rangesPart].filter(Boolean).join(" · ");
-  const headerLabel = [primarySummary, secondaryHint].filter(Boolean).join(" · ");
+  const warning = data.unrecognizedPaths ? t("overviewUnrecognizedPaths") : "";
+  const title = t("overviewTitle");
+  const headerLabel = [title, warning, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
+  // Keep the warning ahead of optional counts when the header is truncated.
+  const summary = warning ? (
+    <>
+      {layout?.compact ? t("overviewCompactTitle") : title}
+      <Text style={[noticeStyles.warningText, { color: theme.colors.statusWarning }]}>{" · "}{warning}</Text>
+    </>
+  ) : [title, inputPart].filter(Boolean).join(" · ");
+  const hint = [warning && inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
 
   return (
     <NoticeShell
+      key={data.raw}
       theme={theme}
       layout={layout}
-      icon="Activity"
-      summary={primarySummary}
-      hint={layout?.compact ? "" : secondaryHint}
+      icon={warning ? "AlertTriangle" : "Activity"}
+      tone={warning ? "warning" : "neutral"}
+      singleLine
+      summary={summary}
+      hint={layout?.compact ? "" : hint}
       headerLabel={headerLabel}
       raw={data.raw}
-      renderDetails={() => <OverviewDetails key={data.raw} data={data} theme={theme} layout={layout} />}
+      renderDetails={() => <OverviewDetails data={data} theme={theme} layout={layout} />}
     />
   );
 }
@@ -404,5 +426,5 @@ const styles = StyleSheet.create({
   moreToggle: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, paddingVertical: 2 },
   moreToggleText: { fontWeight: "500" },
   pressed: { opacity: 0.72 },
-  pckNote: { borderLeftWidth: 2, paddingLeft: 8 },
+  note: { borderLeftWidth: 2, paddingLeft: 8 },
 });
