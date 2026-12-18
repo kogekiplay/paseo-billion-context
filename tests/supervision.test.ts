@@ -54,7 +54,20 @@ async function running(t: TestContext, overrides?: Partial<typeof timing>) {
   const url = await setup.proxy.ensure();
   const initial = await health(url);
   assert.ok(initial);
-  return { ...setup, url, initial };
+  // Windows terminates the process without running its SIGTERM handler.
+  // Observe the supervisor's signal and pair it with the child's status log.
+  const signals: Entry[] = [];
+  if (process.platform === "win32") {
+    t.mock.method(console, "info", (line: string) => {
+      const entry = JSON.parse(line);
+      if (entry.event === "signal" && entry.signal === "SIGTERM") {
+        signals.push({ ...entry, at: Date.parse(entry.time) });
+      }
+    });
+  }
+  const events = (name: string) => name === "term" && process.platform === "win32"
+    ? signals : setup.events(name);
+  return { ...setup, url, initial, events };
 }
 
 async function streams(t: TestContext, url: string) {

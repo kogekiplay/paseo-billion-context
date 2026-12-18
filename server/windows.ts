@@ -66,6 +66,13 @@ export function windowsProgram(
     for (const entry of entries) {
       const target = path.join(modules, entry);
       if (isFile(target)) return target;
+      // A private prefix may place bin/bili.cmd one level below node_modules.
+      if (tool === "bili" && path.basename(dir).toLowerCase() === "bin") {
+        const prefix = path.dirname(dir);
+        if (!explicit && prefix.toLowerCase() === current) continue;
+        const sibling = path.join(prefix, "node_modules", entry);
+        if (isFile(sibling)) return sibling;
+      }
     }
   }
   throw new Error("Windows executable unavailable");

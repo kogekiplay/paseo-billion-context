@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { win32 } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import type { PluginLaunchWrap } from "@getpaseo/plugin/server";
 import { claudeLaunch, cliLaunch, codexLaunch, directCodex } from "../server/launch.ts";
@@ -36,6 +39,21 @@ test("managed Windows launch owns bili.exe or the actual Node process, never cmd
   assert.deepEqual(windowsBili(custom, host(env, custom, node)), [node, custom]);
   assert.throws(() => windowsBili(shim, host(env, shim, node)));
   assert.throws(() => windowsBili(shim, host(env, shim, index)));
+});
+
+test("private bili bin shim finds the prefix package only after checking the shim directory", () => {
+  const bin = win32.join(prefix, "bin");
+  const shim = win32.join(bin, "bili.cmd");
+  const local = win32.join(bin, "node_modules/billion-context/dist/index.js");
+  const env = { Path: bin + ";" + win32.dirname(node) };
+  for (const binary of ["bili", shim, win32.join(bin, "bili")]) {
+    assert.deepEqual(windowsBili(binary, host(env, shim, index, node)), [node, index]);
+    assert.deepEqual(windowsBili(binary, host(env, shim, index, local, node)), [node, local]);
+  }
+  assert.throws(() => windowsBili(shim, host(env, index, node)));
+  assert.throws(() => windowsBili("bili", { ...host(env, shim, index, node), cwd: prefix }));
+  const other = win32.join(prefix, "scripts/bili.cmd");
+  assert.throws(() => windowsBili(other, host(env, other, index, node)));
 });
 
 test("standard npm prefixes, host Node and mixed-case environment names", () => {
@@ -175,6 +193,49 @@ test("Codex Windows wrap preserves app-server argv, configured routing, MCP and 
   const direct = wrapForWindows(() => directCodex("api"));
   assert.deepEqual(run(direct, "app-server"), ["app-server", "-c", 'openai_base_url="https://api.openai.com/v1"']);
 });
+
+test("Windows Codex treats mixed-case gateway and home keys like uppercase keys",
+  { skip: process.platform !== "win32" }, async t => {
+    const home = await mkdtemp(join(tmpdir(), "codex-home-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const gateway = "http://127.0.0.1:8901/v1";
+    const mixed = { USERPROFILE: home, Codex_Home: home, OpenAI_Base_Url: gateway };
+    const upper = { USERPROFILE: home, CODEX_HOME: home, OPENAI_BASE_URL: gateway };
+    const compare = async () => {
+      const wrap = await cliLaunch("codex", base, mixed);
+      assert.deepEqual(wrap, await cliLaunch("codex", base, upper));
+      return run(wrap, "app-server");
+    };
+    assert.deepEqual(await compare(), ["app-server", "-c", 'openai_base_url="' + base + '/bili/' + gateway + '"']);
+    await writeFile(join(home, "config.toml"), 'openai_base_url = "https://configured.example/v1"\n[mcp_servers.bili]');
+    assert.deepEqual(await compare(), [
+      "app-server", "-c", 'openai_base_url="' + base + '/bili/https://configured.example/v1"',
+      "-c", "mcp_servers.bili.enabled=false",
+    ]);
+  });
+
+test("Windows wrapper termination closes the real child stdin",
+  { skip: process.platform !== "win32", timeout: 8000 }, async t => {
+    const [command, ...args] = directCodex("chatgpt");
+    const script = "process.stdin.resume(); console.log(process.pid)";
+    const wrapper = spawn(command, [...args, "node", "-e", script, "--"], { windowsHide: true });
+    t.after(() => { wrapper.stdin.end(); wrapper.kill(); });
+    const [ready] = await once(wrapper.stdout, "data", { signal: AbortSignal.timeout(4000) });
+    const pid = Number(ready);
+    assert.ok(pid > 0);
+    process.kill(pid, 0);
+    assert.ok(wrapper.kill());
+    for (let i = 0; i < 100; i++) {
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+        return;
+      }
+      await delay(30);
+    }
+    assert.fail("child remained alive after wrapper termination");
+  });
 
 test("Claude Windows settings match mixed-case endpoints and cloud transport switches", () => {
   const settings = JSON.stringify({ env: { Anthropic_Base_Url: "https://mixed.example" } });

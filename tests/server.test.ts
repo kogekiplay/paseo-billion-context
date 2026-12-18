@@ -248,6 +248,34 @@ test("Codex retains explicit upstream on fail-open without replacing a pre-exist
   assert.deepEqual(wrapped.wrap, ["/original"]);
 });
 
+test("Windows fail-open retains the original Codex launch when Node is unavailable", async t => {
+  const { externalUrl, setHealthy } = await fixture(t);
+  setHealthy(false);
+  const { platform, env, execPath } = process;
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    process.execPath = "C:\\Paseo\\Paseo.exe";
+    process.env = {};
+    for (const codexUpstream of ["chatgpt", "api"] as const) {
+      const app = register(t, {
+        ...DEFAULT_SETTINGS, codex: true, codexUpstream, failOpen: true, mode: "external", externalUrl,
+      });
+      const input = request({ provider: "codex" });
+      const original = structuredClone(input);
+      const before = warn.mock.callCount();
+      assert.equal(await app.open(input), undefined);
+      assert.deepEqual(input, original);
+      assert.equal(warn.mock.callCount(), before + 1);
+      assert.match(String(warn.mock.calls[before].arguments[0]), /without Node/);
+    }
+  } finally {
+    process.env = env;
+    process.execPath = execPath;
+    Object.defineProperty(process, "platform", { value: platform });
+  }
+});
+
 test("panel reports a metrics failure without marking the external proxy offline", async (t) => {
   const { externalUrl, setHealthy } = await fixture(t);
   const app = register(t, { ...DEFAULT_SETTINGS, mode: "external", externalUrl });
