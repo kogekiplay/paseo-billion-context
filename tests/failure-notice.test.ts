@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { failureNoticeSchema, parseFailureNotice, type FailureNotice } from "../client/failure-notice.ts";
-import { sampleFailure } from "./fixtures/failure.ts";
+import { sampleFailure, staleCause, unknownFailure } from "./fixtures/failure.ts";
 
 const expected: FailureNotice = {
   raw: sampleFailure, startRef: "m00018", endRef: "m00024", deadRefs: ["m00018"],
@@ -116,4 +116,97 @@ test("requires the exact 200-character echo and one ellipsis, with no other trai
     " Errors: " + echo.replace("m00018", "m00019"), " Errors: " + echo.replace("…", "..."),
     " Errors: " + echo + "…", " Errors: " + echo + " | something else", " Errors: " + echo + "\n---",
   ]) assert.equal(parseFailureNotice(receipt + suffix), undefined);
+});
+
+const unknownStart = unknownFailure(["m00012", "m00017", "start"]);
+const unknownEnd = unknownFailure(["m00012", "m00017", "end"]);
+const batch = unknownFailure(["m00012", "m00017", "start"], ["m00022", "m00023", "end"], ["m00012", "m00025", "start"]);
+
+test("distinguishes sparse start and end refs from DEAD while retaining the exact receipt", () => {
+  const three = unknownEnd.replace("(2, oldest", "(3, oldest")
+    .replace(" · 1 user", "  · 1 user")
+    .replace(" Do not repeat", "  m00042–m00044  7 msgs  2.9K [tool 71% | text 29%] · 2 user msgs Do not repeat");
+  const wrapped = "---\n\n" + three.replace("FAILED: ", "FAILED:\n").replace("; range", ";\nrange")
+    .replace(" [cause:", "\n[cause:").replace(" [Context", "\n[Context").replace(" m00027", "\n  m00027")
+    .replace(" Errors: ", "\nErrors: ").replace("… | ", "… |\n") + "\n";
+  for (const [raw, endpoint, rangeCount] of [
+    [unknownStart, "start", 2], [unknownEnd, "end", 2], [three, "end", 3],
+    [wrapped, "end", 3], [wrapped.replaceAll("\n", "\r\n"), "end", 3],
+    [unknownStart.replace(recovery, "No eligible message ranges are available now; continue the task without compressing. Recheck acp_status after the context changes."), "start", 0],
+  ] as const) {
+    const parsed = parseFailureNotice(raw);
+    assert.deepEqual(parsed, {
+      raw, startRef: "m00012", endRef: "m00017", cause: "stale-ref", deadRefs: [], rangeCount,
+      unknownRanges: [{ startRef: "m00012", endRef: "m00017", endpoint }],
+    });
+    assert.deepEqual(failureNoticeSchema.parse(parsed), parsed);
+  }
+
+  // Positions can straddle an unallocated number. Only an actual endpoint is evidence.
+  assert.equal(parseFailureNotice(unknownStart.replace("m00003–m00006", "m00003–m00013"))?.rangeCount, 2);
+  assert.equal(parseFailureNotice(unknownStart.replace(" and 2 active block(s) (their folded refs sit inside the same range)", ""))?.rangeCount, 2);
+});
+
+test("checks each failed range in a batch, including a repeated start beyond the echo limit", () => {
+  const parsed = parseFailureNotice(batch);
+  assert.deepEqual(parsed?.unknownRanges, [
+    { startRef: "m00012", endRef: "m00017", endpoint: "start" },
+    { startRef: "m00022", endRef: "m00023", endpoint: "end" },
+    { startRef: "m00012", endRef: "m00025", endpoint: "start" },
+  ]);
+  assert.equal(parsed?.rangeCount, 2);
+  assert.deepEqual(batch.split(" Errors: ")[1].split(" | ").map(v => v.length), [201, 201, 201]);
+  for (const changes of [
+    { deadRefs: ["m00012"] }, { cause: "content-changed" }, { unknownRanges: [] }, { unknownRanges: undefined },
+    { startRef: "m00011" }, { endRef: "m00018" }, { unknownRanges: [{ ...parsed?.unknownRanges?.[0], endpoint: "both" }] },
+  ]) assert.equal(failureNoticeSchema.safeParse({ ...parsed, ...changes }).success, false);
+});
+
+// Recompute correct echoes to isolate contradictions in the diagnostics themselves.
+function refreshEcho(raw: string): string {
+  const body = raw.split(" Errors: ")[0];
+  const errors = body.split("FAILED: ")[1].split(" [cause: ")[0].split(/; (?=range )/);
+  return body + " Errors: " + errors.slice(0, 3).map(s => s.slice(0, 200) + "…").join(" | ");
+}
+
+test("does not hide conflicting diagnostic counts, endpoint labels or missing ranges behind a valid echo", () => {
+  for (const raw of [
+    unknownStart.replace("startId=m00012", "endId=m00012"), unknownStart.replace('startId="m00012"', 'startId="m00017"'),
+    unknownEnd.replace("m00012..m00017", "m00012..m00018"), unknownEnd.replace("endId=m00017", "endId=m00012"),
+    unknownStart.replace("None of the 1", "None of the 2"), unknownStart.replace("request=1/1", "request=2/2"),
+    unknownStart.replace("request=1/1", "request=1/2"), unknownStart.replace("request=1/1", "request=0/1"),
+    unknownStart.replace("request=1/1", "request=01/1"), unknownStart.replace("Do not probe", "Try probing"),
+    unknownStart.replace("was never allocated", "was allocated"), unknownStart.replace("reports.; range", "reports. range"),
+    batch.replace("m00012..m00025", "m00013..m00025"), batch.replace("request=3/3", "request=2/3"),
+    batch.replace("startId=m00012, endId=m00023", "endId=m00023, startId=m00012"),
+    batch.replace(", endId=m00023", ", endId=m00023, startId=m00012"),
+    unknownFailure(["m00015", "m00013", "start"]), unknownFailure(["m00012", "m00012", "end"]),
+    unknownFailure(["m00012", "m00013", "start"], ["m00012", "m00014", "end"]),
+    unknownFailure(["m00000", "m00017", "start"]), unknownFailure(["m00012", "m000017", "start"]),
+  ]) assert.equal(parseFailureNotice(refreshEcho(raw)), undefined);
+});
+
+test("requires a consistent snapshot, current offer, exact stale-ref cause and all echoes", () => {
+  const [body, echoes] = unknownStart.split(" Errors: ");
+  const [gateEcho, detailEcho] = echoes.split(" | ");
+  for (const raw of [
+    unknownStart.replace(staleCause, "stale-ref"), unknownStart.replace(cause, ""),
+    unknownStart.replace(staleCause, "content-changed — the messages behind those refs changed and carry new refs now"),
+    unknownStart.replace("highest allocated ref=m00060", "highest allocated ref=m00061"),
+    unknownStart.replace("newest message is m00060", "newest message is m00059"),
+    unknownStart.replaceAll("m00001–", "m00061–"), unknownStart.replaceAll("m00060", "m00014"),
+    unknownStart.replace("2 active block(s)", "3 active block(s)"), unknownStart.replace("42 message(s)", "8 message(s)"),
+    unknownStart.replace("m00003–m00006", "m00003–m00012"), unknownEnd.replace("m00027", "m00017"),
+    unknownStart.replace("m00031", "m00061"), unknownStart.replace("m00031", "m00027"),
+    unknownStart.replace("m00031", "m000031"), unknownStart.replace("m00027–m00031", "m00003–m00006"),
+    unknownStart.replace("1 user msg", "2 user msg"), unknownStart.replace("2, oldest", "1, oldest"),
+    unknownStart.replace("1 user msg", "1 user msg  ⚠️ NOT recommended unless you are certain."),
+    unknownStart.replace("ranges (use", "ranges from the last compression check (use"),
+    unknownStart.replace(" [Context", " WARNING [Context"), "Example\n" + unknownStart, unknownStart + "\nReply",
+    unknownStart + "\n" + sampleFailure, unknownStart.slice(0, -1), body, body + " Errors: " + gateEcho,
+    body + " Errors: " + detailEcho, body + " Errors: " + detailEcho + " | " + gateEcho,
+    body + " Errors: " + echoes.replace("startId=m00012", "startId=m00013"),
+    body + " Errors: " + echoes.replace("m00012..m00017", "m00012..m00018"),
+    body + " Errors: " + echoes.replace("…", "..."), batch.slice(0, -204), batch + " | " + detailEcho,
+  ]) assert.equal(parseFailureNotice(raw), undefined);
 });

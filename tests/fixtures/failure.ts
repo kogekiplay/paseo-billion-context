@@ -21,3 +21,28 @@ export const sampleFailure = [
   "Do not repeat the rejected call unchanged; use only the eligible ranges listed here.",
   `Errors: ${error.slice(0, 200)}…`,
 ].join(" ");
+
+// Synthetic sparse-ref failures. Bili emits one diagnostic per rejected range
+// but de-duplicates labels in the gate and echoes only the first three errors.
+export const staleCause = "stale-ref — the refs do not exist in this session's ref space (another generation, a typo, or pruned gaps)";
+
+export function unknownFailure(...ranges: [string, string, "start" | "end"][]): string {
+  const endpoints = new Set<string>();
+  const details = ranges.map(([start, end, side]) => {
+    const ref = side === "start" ? start : end;
+    endpoints.add(`${side}Id=${ref}`);
+    return `range ${start}..${end}: ${side}Id="${ref}" was never allocated in this session or was pruned after allocation — the ref space is sparse, so a number at or below the highest is not necessarily present; this is not a cross-session ref. run acp_status for current refs.`;
+  });
+  const n = ranges.length;
+  const gate = [
+    `None of the ${n} requested range(s) resolved — every ref is unknown to this session, failing endpoints: ${[...endpoints].join(", ")}.`,
+    "Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them.",
+    "An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse.",
+    error.slice(error.indexOf("[diagnostics:")).replace("request=0/1", `request=${n}/${n}`),
+    "Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.",
+  ].join(" ");
+  const snapshot = sampleFailure.slice(sampleFailure.indexOf("[Context snapshot"), sampleFailure.indexOf(" Errors:"));
+  const errors = [gate, ...details];
+  const echoes = errors.slice(0, 3).map(part => part.slice(0, 200) + "…").join(" | ");
+  return `❌ [ACP] Compression FAILED: ${errors.join("; ")} [cause: ${staleCause}] ${snapshot} Errors: ${echoes}`;
+}

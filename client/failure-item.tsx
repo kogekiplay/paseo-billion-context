@@ -23,6 +23,11 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
   const deadCount = data.deadRefs.length;
   const firstRef = data.deadRefs[0] ?? "";
   const badge = t("failureBadge");
+  const unknown = data.unknownRanges;
+  const unknownLabel = ({ startRef, endRef, endpoint }: NonNullable<FailureNotice["unknownRanges"]>[number]) =>
+    endpoint === "start"
+      ? t("failureUnknownStart", { ref: startRef })
+      : t("failureUnknownEnd", { ref: endRef });
   const fullDeadSummary = deadCount === 1
     ? t("failureSummarySingle", { ref: firstRef })
     : deadCount > 1
@@ -34,13 +39,16 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
   const compactDeadSummary = deadCount > 1
     ? t("failureSummaryMultiCompact", { countLabel: formatNumber(deadCount) })
     : fullDeadSummary;
-  const deadSummary = layout?.compact ? compactDeadSummary : fullDeadSummary;
-  const headerLabel = `${badge} · ${fullDeadSummary}`;
+  const fullSummary = !unknown ? fullDeadSummary
+    : unknown.length === 1 ? unknownLabel(unknown[0])
+      : t("failureUnknownMultiple", { countLabel: formatNumber(unknown.length) });
+  const headerLabel = `${badge} · ${fullSummary}`;
 
   const causeKey = Object.hasOwn(causeKeys, data.cause)
     ? causeKeys[data.cause as keyof typeof causeKeys]
     : undefined;
-  const causeText = causeKey ? t(causeKey) : t("failureCauseOther", { cause: data.cause });
+  const causeText = unknown ? t("failureUnknownCause")
+    : causeKey ? t(causeKey) : t("failureCauseOther", { cause: data.cause });
   const candidatesText = t("failureCandidatesValue", {
     count: data.rangeCount,
     countLabel: formatNumber(data.rangeCount),
@@ -48,15 +56,19 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
 
   return (
     <NoticeShell
+      key={data.raw}
       theme={theme}
       layout={layout}
       icon="AlertTriangle"
       tone="danger"
+      singleLine={!!unknown}
       summary={
         <>
-          <Text style={[noticeStyles.emphasis, { color: colors.statusDanger }]}>{badge}</Text>
+          <Text style={[noticeStyles.emphasis, { color: colors.statusDanger }]}>
+            {layout?.compact && unknown ? t("failureCompactBadge") : badge}
+          </Text>
           {" · "}
-          {deadSummary}
+          {layout?.compact && !unknown ? compactDeadSummary : fullSummary}
         </>
       }
       headerLabel={headerLabel}
@@ -65,7 +77,7 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
         <>
           <View style={noticeStyles.metaRow}>
             <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
-              {t("failureRangeLabel")}
+              {unknown ? t("failureRequestedRanges", { count: unknown.length }) : t("failureRangeLabel")}
             </Text>
             <Text
               selectable
@@ -74,11 +86,13 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
                 { fontFamily: monoFont, fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
               ]}
             >
-              {`${data.startRef}–${data.endRef}`}
+              {unknown && unknown.length > 1
+                ? unknown.map(range => `${range.startRef}–${range.endRef} · ${unknownLabel(range)}`).join("\n")
+                : `${data.startRef}–${data.endRef}`}
             </Text>
           </View>
 
-          <View style={noticeStyles.metaRow}>
+          {!unknown && <View style={noticeStyles.metaRow}>
             <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
               {t("failureDeadRefsLabel", { count: deadCount })}
             </Text>
@@ -91,7 +105,7 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
             >
               {data.deadRefs.join(listSeparator)}
             </Text>
-          </View>
+          </View>}
 
           <View style={noticeStyles.metaRow}>
             <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
@@ -129,7 +143,7 @@ export function FailureNoticeItem({ item, theme, layout }: PluginTimelineItemPro
               { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
             ]}
           >
-            {t("failureAdvice")}
+            {t(unknown ? "unknownRefsAdvice" : "failureAdvice")}
           </Text>
         </>
       )}

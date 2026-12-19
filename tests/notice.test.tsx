@@ -13,7 +13,7 @@ import type {
 import { PluginTranslationProvider, PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import type { FailureNotice } from "../client/failure-notice.ts";
 import type { OverviewNotice } from "../client/overview-notice.ts";
-import { sampleFailure } from "./fixtures/failure.ts";
+import { sampleFailure, staleCause, unknownFailure } from "./fixtures/failure.ts";
 import {
   climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
   sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
@@ -2025,3 +2025,134 @@ test("all six NoticeShell renderers align icon/text columns and row height with 
     if (after.detailsStart !== undefined) assert.equal(after.detailsStart, 0);
   }
 });
+
+const unknownOverview = sampleOverview.replace("STORAGE —",
+  "FOLD BASE GENERATION MISMATCH — last compress failure: " + staleCause
+  + ". The refs that failed do not exist in this session's current ref space; the Compressible-ranges list above was re-derived from the current view — compress only ranges it lists. If refs keep failing, start a fresh conversation.\n\nSTORAGE —",
+).replace("[/acp-status]", "\n" + pathsWarning + "\n[/acp-status]");
+
+const unknownStart = unknownFailure(["m00012", "m00017", "start"]);
+const unknownEnd = unknownFailure(["m00012", "m00017", "end"])
+  .replace("(2, oldest", "(3, oldest")
+  .replace(" Do not repeat", "  m00042–m00047  6 msgs  2.4K [tool 67% | text 33%] · 2 user msgs Do not repeat");
+
+test("compression failure notice resets details and original when switching between DEAD and stale-ref", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const dataFor = (text: string) => {
+    const result = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+      item: { type: "assistant_message", text }, phase: "complete",
+    });
+    assert.ok(result);
+    const [item] = result.items;
+    assert.equal(item.type, "plugin");
+    assert.equal(item.kind, "failure-notice");
+    assert.equal(item.version, 1);
+    return item.data;
+  };
+  const view = await renderPluginItem(t, "failure-notice", 1, dataFor(sampleFailure), "zh-CN", { findRenderer });
+  for (const [index, raw] of [sampleFailure, unknownStart, sampleFailure].entries()) {
+    if (index > 0) await view.updateData(dataFor(raw));
+    const dead = raw === sampleFailure;
+    const current = dead ? /m00018/ : /m00012/;
+    const previous = dead ? /m00012|找不到起点/ : /m00018|已失效/;
+    assert.equal(view.buttons().length, 1);
+    const header = view.buttons()[0].props;
+    assert.equal(header.accessibilityState.expanded, false);
+    assert.match(header.accessibilityLabel, current);
+    assert.doesNotMatch(header.accessibilityLabel, previous);
+    assert.match(view.text(), current);
+    assert.doesNotMatch(view.text(), previous);
+    await view.pressButton(0);
+    assert.doesNotMatch(view.text(), previous);
+    assert.doesNotMatch(view.text(), /Context snapshot|Errors:/);
+    const toggle = view.buttons().findIndex(b => /原始通知/.test(b.props.accessibilityLabel));
+    assert.ok(toggle > 0);
+    assert.equal(view.buttons()[toggle].props.accessibilityState.expanded, false);
+    await view.pressButton(toggle);
+    assert.ok(view.text().includes(raw));
+  }
+});
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const [scenario, sample] of [["start", unknownStart], ["end", unknownEnd], ["overview", unknownOverview]] as const) {
+    test(`unknown refs: ${scenario} renders independently in ${phase} and preserves the original`, async (t) => {
+      const { transformer, findRenderer } = mountClient(t);
+      const raw = phase === "complete" ? sample.replaceAll("\n", "\r\n") : sample;
+      const result = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+        item: { type: "assistant_message", text: raw }, phase,
+      });
+      assert.ok(result);
+      assert.equal(result.items.length, 1);
+      const [item] = result.items;
+      assert.equal(item.type, "plugin");
+      assert.equal(item.kind, scenario === "overview" ? "overview-notice" : "failure-notice");
+      assert.equal(item.version, 1);
+      for (const locale of ["zh-CN", "en"]) {
+        const en = locale === "en";
+        const compact = phase === "streaming";
+        const view = await renderPluginItem(t, item.kind, item.version, item.data, locale, { compact, findRenderer });
+        const header = () => view.buttons()[0].props;
+        const warning = en ? /Unknown refs/i : /编号不可用/;
+        assert.equal(view.buttons().length, 1);
+        assert.equal(header().accessibilityState.expanded, false);
+        if (scenario === "overview") {
+          assert.match(header().accessibilityLabel, warning);
+          assert.match(view.text(), warning);
+        } else {
+          const endpoint = scenario === "start" ? (en ? "start" : "起点") : (en ? "end" : "终点");
+          const ref = scenario === "start" ? "m00012" : "m00017";
+          const title = new RegExp((en ? "Compression failed.*Unknown " : "压缩失败.*找不到") + endpoint + ".*" + ref, "i");
+          assert.match(header().accessibilityLabel, title);
+          assert.match(view.text(), compact ? new RegExp(ref) : title);
+        }
+        assert.doesNotMatch(view.text(), /Context snapshot|FOLD BASE|Errors:|UNRECOGNIZED PATHS/);
+        await view.pressButton(0);
+        assert.equal(header().accessibilityState.expanded, true);
+        const details = view.text();
+        assert.doesNotMatch(details, /DEAD|已失效|失效编号|历史损坏|已切换模型|expired|history (?:is )?corrupt|model was switched/i);
+        assert.doesNotMatch(details, /Context snapshot|FOLD BASE|Errors:|UNRECOGNIZED PATHS/);
+        if (scenario !== "overview") {
+          assert.match(details, /acp_status/);
+          assert.match(details, en ? /guess|probe/i : /猜|试探/);
+          assert.match(details, en ? /retry|repeat|resubmit/i : /重试|重复|重发/);
+          const count = scenario === "start" ? 2 : 3;
+          assert.match(details, new RegExp(en
+            ? `(?:available|ranges?)[^0-9]{0,32}${count}(?![0-9])|${count}\\s*ranges?`
+            : `(?:当时|可压缩|可用)[^0-9]{0,16}${count}(?![0-9])|${count}\\s*段`, "i"));
+          assert.doesNotMatch(details, /m00003|m00027|m00042/);
+        }
+        const toggle = view.buttons().findIndex(b => /原始通知|original notice/i.test(b.props.accessibilityLabel));
+        assert.ok(toggle > 0);
+        await view.pressButton(toggle);
+        assert.ok(view.text().includes(raw));
+        await view.pressButton(toggle);
+        assert.equal(view.text(), details);
+        await view.pressButton(0);
+        assert.equal(header().accessibilityState.expanded, false);
+        assert.equal(view.buttons().length, 1);
+      }
+    });
+  }
+
+  test(`unknown refs: malformed and mixed ${phase} messages pass through`, (t) => {
+    const { transformer } = mountClient(t);
+    const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+    for (const text of [
+      unknownStart.slice(0, -1), unknownEnd.split(" Errors:")[0],
+      unknownStart.replace("startId=m00012", "startId=m00016"),
+      unknownStart.replace("request=1/1", "request=0/1"),
+      unknownStart.replace("Current compressible ranges (use these refs exactly as listed):",
+        "Current compressible ranges from the last compression check (use these refs exactly as listed; recheck acp_status if one is rejected):")
+        .replace(" unchanged; use only the eligible ranges listed here.", " unchanged."),
+      unknownStart.replace("newest message is m00060", "newest message is m00059"),
+      unknownEnd.replace("… | range", "… | other"),
+      unknownEnd.replace("3, oldest", "2, oldest"),
+      unknownEnd.replace(staleCause, "unrecognized cause"),
+      unknownOverview.replace(staleCause, "unrecognized cause"),
+      unknownOverview.slice(0, -4), "Example\n" + unknownStart, unknownEnd + "\nReply",
+      unknownOverview + "\nReply", unknownStart + "\n" + unknownOverview,
+    ]) {
+      assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined);
+    }
+  });
+}

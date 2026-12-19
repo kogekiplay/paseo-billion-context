@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { overviewNoticeSchema, parseOverviewNotice, type OverviewNotice } from "../client/overview-notice.ts";
+import { staleCause } from "./fixtures/failure.ts";
 import {
   climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
   sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
@@ -50,6 +51,41 @@ const pathsNotice = (requests: number | string, paths: number | string, top: str
   + "Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
 const withPaths = (overview: string, notice: string) => overview.replace("\n[/acp-status]", `\n\n${notice}\n[/acp-status]`);
 const tenPaths = Array.from({ length: 10 }, (_, index) => `/demo/${index}×2`).join(", ");
+
+const unknownRefs = `FOLD BASE GENERATION MISMATCH — last compress failure: ${staleCause}. The refs that failed do not exist in this session's current ref space; the Compressible-ranges list above was re-derived from the current view — compress only ranges it lists. If refs keep failing, start a fresh conversation.`;
+
+test("keeps the last unknown-ref warning independent of PCK, path counts and other diagnostics", () => {
+  const traffic = pathsNotice(8, 2, "/demo/catalog×6, /bili/https://<host>/demo/index×2");
+  for (const base of [sample, heavyOverview, largeOverview]) {
+    const status = withPaths(base.replace("STORAGE —", unknownRefs + "\n\nSTORAGE —"), traffic);
+    for (const raw of [status, (`---\n\n${title}\n${status}\n`).replaceAll("\n", "\r\n")]) {
+      const parsed = parseOverviewNotice(raw);
+      assert.deepEqual(parsed, {
+        ...parseOverviewNotice(base), raw, unknownRefs: true, pckOff: true, unrecognizedPaths: { requests: 8, paths: 2 },
+      });
+      assert.deepEqual(overviewNoticeSchema.parse(parsed), parsed);
+      assert.doesNotMatch(JSON.stringify({ ...parsed, raw: undefined }), /demo\/|<host>|stale-ref/);
+    }
+  }
+});
+
+test("only accepts the exact stale-ref status paragraph once and in wire order", () => {
+  const valid = sample.replace("STORAGE —", unknownRefs + "\n\nSTORAGE —");
+  const parsed = parseOverviewNotice(valid);
+  assert.equal(parsed?.unknownRefs, true);
+  assert.equal(parsed?.deadRefs, undefined);
+  assert.equal(overviewNoticeSchema.safeParse({ ...parsed, unknownRefs: "/demo/catalog" }).success, false);
+  for (const raw of [
+    valid.replace(staleCause, "stale-ref"), valid.replace(staleCause, "substrate-destruction"),
+    valid.replace("another generation", "a model switch"), valid.replace("current view", "last compression check"),
+    valid.replace(unknownRefs, unknownRefs.slice(0, -1)), valid.replace(unknownRefs, unknownRefs + "\nWarning"),
+    valid.replace(unknownRefs, unknownRefs + "\n\n" + unknownRefs),
+    valid.replace(unknownRefs, "COMPRESS CIRCUIT BREAKER: ARMED\n\n" + unknownRefs),
+    sample.replace("PCK SELF", unknownRefs + "\n\nPCK SELF"), sample.replace("Nudge:", unknownRefs + "\n\nNudge:"),
+    valid.replace("prompt_cache_key", "other_key"), withPaths(valid, pathsNotice(4, 1, "/demo×2")),
+    withPaths(valid, pathsNotice(2, 1, "/demo?path×2")), "comment\n" + valid, valid + "\nreply",
+  ]) assert.equal(parseOverviewNotice(raw), undefined);
+});
 
 test("keeps zero-block heavy starts and distinguishes completed, undated and pending native rebases", () => {
   const at = "2032-03-04T08:34:00.123Z";

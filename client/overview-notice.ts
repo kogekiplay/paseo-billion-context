@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { staleRefCause } from "./failure-notice.ts";
 
 const count = z.int().nonnegative();
 const positive = z.int().positive();
@@ -94,6 +95,7 @@ export const overviewNoticeSchema = z.object({
     total: positive, spans: z.array(z.string().regex(deadSpan)).min(1).max(8), more: count,
   }).optional(),
   nativeCompaction: nativeCompaction.optional(),
+  unknownRefs: z.literal(true).optional(),
   storage: z.string().optional(),
   pckOff: z.boolean(),
   unrecognizedPaths: z.object({
@@ -325,6 +327,8 @@ function parseNativeCompaction(section: string): OverviewNotice["nativeCompactio
   return { lane, at, pendingRebase: false, ...(completed[1] !== "?" && { rebasedAt: completed[1] }) };
 }
 
+const unknownRefsNotice = `FOLD BASE GENERATION MISMATCH — last compress failure: ${staleRefCause}. The refs that failed do not exist in this session's current ref space; the Compressible-ranges list above was re-derived from the current view — compress only ranges it lists. If refs keep failing, start a fresh conversation.`;
+
 const storageModes = new Map([
   ["STORAGE — storage: sqlite (unified-only, json envelope off)", "sqlite"],
   ["STORAGE — storage: full (unified-first reads, dual-write)", "full"],
@@ -425,6 +429,10 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (parts[0]?.startsWith("HOST-NATIVE COMPACTION")) {
     notice.nativeCompaction = parseNativeCompaction(parts.shift()!);
     if (!notice.nativeCompaction) return;
+  }
+  if (parts[0] === unknownRefsNotice) {
+    notice.unknownRefs = true;
+    parts.shift();
   }
   const storage = storageModes.get(parts[0]);
   if (storage) {

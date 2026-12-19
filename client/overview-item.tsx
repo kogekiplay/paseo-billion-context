@@ -168,6 +168,12 @@ function OverviewDetails({
 
   return (
     <>
+      {data.unknownRefs && (
+        <View style={warningStyle}>
+          <Text style={noteStyle}>{t("overviewUnknownRefsNote")}</Text>
+          <Text style={[noteStyle, noticeStyles.emphasis]}>{t("unknownRefsAdvice")}</Text>
+        </View>
+      )}
       {(native || dead) && (
         <View style={warningStyle}>
           {native && (
@@ -448,6 +454,7 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     : "";
 
   const warnings = [
+    data.unknownRefs && t("overviewUnknownRefs"),
     data.unrecognizedPaths && t("overviewUnrecognizedPaths"),
     data.deadRefs && t("overviewDeadRefs"),
     data.nativeCompaction && t("overviewNativeCompaction"),
