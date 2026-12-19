@@ -4,16 +4,16 @@
 
 > **Existing sessions? Check the sessions directory before switching.** Even builds with the same version can lose sight of earlier compression state. Fresh installs need no migration. After checking the version, skip to “Start, check and roll back”.
 
-[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-3) is an optional community fork of upstream v0.1.219. It includes the Gemini turn integrity fix from [upstream PR #7915](https://github.com/ranxianglei/billion-context/pull/7915). Duplicate tool results can leave parallel Gemini calls without signatures during replay. This build restores a split batch only when it can verify the original calls and their matching results. It also addresses a Codex WebSocket `response.interrupt` race. Other signature and interruption errors can still occur.
+[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-5) is an optional community fork of upstream v0.1.219. It includes the Gemini turn integrity fix from [upstream PR #7915](https://github.com/ranxianglei/billion-context/pull/7915). Duplicate tool results can leave parallel Gemini calls without signatures during replay. This build restores a split batch only when it can verify the original calls and their matching results. It also addresses a Codex WebSocket `response.interrupt` race. Other signature and interruption errors can still occur.
 
-Build `-3` also accepts Gemini parallel tool results with the `function` or `tool` role or with no role specified. Replay still requires a verified match for each call and result. The build reduces memory use when processing large Codex WebSocket frames. Large requests can still exhaust available memory.
+Some CloudCode requests label an entire group of tool results as `model`. When the group contains only results, `-5` verifies the original calls, signatures and results and checks the encoded request again. A confirmed split that cannot be restored returns a non-retryable HTTP 400. Streaming snapshot digests reduce temporary memory use for long histories. Large requests can still exhaust available memory.
 
-Use Node.js 22.18+ and npm on the **Paseo daemon host**. The commands install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-3). These commands leave your global CLI intact and require no Git checkout.
+Use Node.js 22.18+ and npm on the **Paseo daemon host**. The commands install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-5). These commands leave your global CLI intact and require no Git checkout.
 
-We recommend the prebuilt `paseo-0.1.219-3` Release archive instead of the fork’s default branch. The archive’s SHA-256 is
+We recommend the prebuilt `paseo-0.1.219-5` Release archive instead of the fork’s default branch. The archive’s SHA-256 is
 
 ```text
-e61877c858f7e6cad09ef51ace007120156e310c8cf1b1a1c1a3ec898d05d385
+915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575
 ```
 
 The commands download to a temporary directory and verify SHA-256 before installation. If the destination exists or any step fails, stop and keep the existing installation.
@@ -21,17 +21,17 @@ The commands download to a temporary directory and verify SHA-256 before install
 ## macOS / Linux
 
 ```sh
-prefix="$HOME/.local/share/paseo-bili/0.1.219-3"
+prefix="$HOME/.local/share/paseo-bili/0.1.219-5"
 bin="$prefix/node_modules/.bin/bili"
 (
   set -eu
   node --version
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  pkg="$tmp/billion-context-0.1.219-paseo.3.tgz"
-  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-3/billion-context-0.1.219-paseo.3.tgz' -o "$pkg"
+  pkg="$tmp/billion-context-0.1.219-paseo.5.tgz"
+  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz' -o "$pkg"
   node -e 'const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex");
-    if (hash !== "e61877c858f7e6cad09ef51ace007120156e310c8cf1b1a1c1a3ec898d05d385") throw Error("SHA-256 mismatch")' "$pkg"
+    if (hash !== "915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575") throw Error("SHA-256 mismatch")' "$pkg"
   mkdir -p "$(dirname "$prefix")"
   mkdir "$prefix"
   npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
@@ -43,7 +43,7 @@ bin="$prefix/node_modules/.bin/bili"
 ## Windows PowerShell
 
 ```powershell
-$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-3'
+$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-5'
 $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 & {
   $ErrorActionPreference = 'Stop'
@@ -52,9 +52,9 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
   New-Item -ItemType Directory -Path $tmp | Out-Null
   try {
-    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.3.tgz'
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-3/billion-context-0.1.219-paseo.3.tgz' -OutFile $pkg
-    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne 'e61877c858f7e6cad09ef51ace007120156e310c8cf1b1a1c1a3ec898d05d385') { throw 'SHA-256 mismatch' }
+    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.5.tgz'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz' -OutFile $pkg
+    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne '915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575') { throw 'SHA-256 mismatch' }
     New-Item -ItemType Directory -Path $prefix | Out-Null
     npm.cmd install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
     if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
@@ -69,7 +69,7 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 
 The example uses Node.js 22.18+ to run the JS entry point.
 
-**Windows requires plugin 0.2.8 or later.** Build `-3` has not been tested on Windows. Earlier tests on Windows 11 with Paseo 0.21.5 and Node.js 26.13 confirmed managed proxy startup, a single running instance after plugin reload with the old process gone, the Codex `app-server` handshake and Claude Code argument forwarding. Tests with the actual `codex.exe` and a local mock upstream also verified tool injection and response handling. Windows testing did not cover live model replies or `agy`. Graceful shutdown via POSIX signals is not guaranteed on Windows. Very long Claude Code `--settings` arguments can exceed the Windows command-line length limit.
+**Windows requires plugin 0.2.8 or later.** Build `-5` has not been tested on Windows. Earlier tests on Windows 11 with Paseo 0.21.5 and Node.js 26.13 confirmed managed proxy startup, a single running instance after plugin reload with the old process gone, the Codex `app-server` handshake and Claude Code argument forwarding. Tests with the actual `codex.exe` and a local mock upstream also verified tool injection and response handling. Windows testing did not cover live model replies or `agy`. Graceful shutdown via POSIX signals is not guaranteed on Windows. Very long Claude Code `--settings` arguments can exceed the Windows command-line length limit.
 
 Codex and Claude Code are off by default. Enable each as needed in plugin settings. If you use a custom gateway, set Codex to follow its existing upstream configuration when first enabling it. Leave your login credentials and API keys unchanged.
 
@@ -77,7 +77,7 @@ The plugin launches native `.exe` files directly and resolves standard npm shims
 
 ## Verify, switch and roll back
 
-Check the first line of `--version`. This build reports `0.1.219 (6e97d5a5)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
+Check the first line of `--version`. This build reports `0.1.219 (67011f40)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
 ### Check the data directory before switching
 
 On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.local/share` under the home directory of the account running the Paseo daemon. The Windows installation path does not determine the data location.
@@ -85,9 +85,9 @@ On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.lo
 | Build | Data channel | Default sessions directory relative to the data root |
 |---|---|---|
 | Upstream v0.1.219 (`9c4e7d4b`) | `main` | `billion-context/sessions` |
-| Community paseo-0.1.219-3 (`6e97d5a5`) | `dev` | `billion-context-dev/sessions` |
+| Community paseo-0.1.219-5 (`67011f40`) | `dev` | `billion-context-dev/sessions` |
 
-Builds `-1`, `-2` and `-3` use the `dev` channel. If the current and new builds open the same `index.db`, upgrading requires no migration or path changes. Keep the old executable for rollback.
+Public builds `-1`, `-2`, `-3` and `-5` all use the `dev` channel. Build `-4` was an internal candidate and has no public release. If both builds open the same `index.db`, no migration or path change is needed. Keep the old executable for rollback.
 
 `BILI_SESSIONS_DIR` takes precedence over `sessions.dir` in the bili config, followed by the default above. The managed process inherits the daemon’s environment. Changing a terminal variable does not affect a running daemon. Check the host, account, executable, port and listening PID, then identify the `index.db` that instance actually opens. Record your settings, the block count of an existing session and its recent forwarded request sizes.
 
@@ -142,6 +142,10 @@ Replace the example with the full absolute directory path. Omit the filename, ho
 In **Settings → Plugins → Billion Context → bili executable**, paste the absolute path printed by the installation commands without quotes, `node` or arguments. Save and start if needed. Confirm a single expected instance on the same port, then check health, version and the actual database path. Managed launches use `--no-auto-update`.
 
 Reopen the old session and compare block counts and forwarded request sizes during normal use. If previously present blocks drop to zero, requests grow unexpectedly, `context_length_exceeded` appears or the client repeatedly reconnects, pause retries and recheck the directory and instance. Health and version alone cannot confirm continuity.
+
+Rollback to `0.1.219 (6e97d5a5)` · [paseo-0.1.219-3](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-3) · [billion-context-0.1.219-paseo.3.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-3/billion-context-0.1.219-paseo.3.tgz)
+
+SHA-256 `e61877c858f7e6cad09ef51ace007120156e310c8cf1b1a1c1a3ec898d05d385`
 
 Rollback to `0.1.219 (e790dabb)` · [paseo-0.1.219-2](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-2) · [billion-context-0.1.219-paseo.2.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-2/billion-context-0.1.219-paseo.2.tgz)
 
