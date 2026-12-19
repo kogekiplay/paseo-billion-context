@@ -728,8 +728,43 @@ export function SignatureNoticeItem({ item, theme, layout }: PluginTimelineItemP
   const smallSize = theme.fontSize?.sm ?? 12;
   const monoFont = resolveMonoFont(layout?.platform);
 
+  if ("kind" in data) {
+    return (
+      <NoticeShell
+        key={`signed-batch-split:${data.raw}`}
+        theme={theme}
+        layout={layout}
+        icon="AlertTriangle"
+        singleLine
+        summary={
+          <>
+            <Text style={[styles.emphasis, { color: colors.statusDanger }]}>{t("signatureBlockedBadge")}</Text>
+            {" · "}
+            {t("signatureBlockedShortReason")}
+          </>
+        }
+        headerLabel={t("signatureBlockedHeaderLabel")}
+        raw={data.raw}
+        defaultExpanded={false}
+        defaultShowRaw={false}
+        tone="danger"
+        rawShowLabel={t("signatureShowRaw")}
+        rawHideLabel={t("signatureHideRaw")}
+        renderDetails={() => (
+          <Text
+            accessibilityRole="alert"
+            style={[styles.note, { fontSize: smallSize, lineHeight: Math.round(smallSize * 1.45), color: colors.foreground }]}
+          >
+            {t("signatureBlockedExplanation")}
+          </Text>
+        )}
+      />
+    );
+  }
+
   return (
     <NoticeShell
+      key={`upstream:${data.raw}`}
       theme={theme}
       layout={layout}
       icon="AlertTriangle"

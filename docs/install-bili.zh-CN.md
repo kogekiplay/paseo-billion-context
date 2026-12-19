@@ -4,16 +4,16 @@
 
 > **已有会话？切换前先核对会话目录。** 即使版本号相同，换版也可能让旧会话读不到压缩状态。全新安装无需迁移，核对版本后可跳到「启动、检查与切回」。
 
-[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-5) 是基于上游 v0.1.219 的可选社区版。它引入了[上游 PR #7915](https://github.com/ranxianglei/billion-context/pull/7915) 的 Gemini 回合完整性修复。重复的工具结果可能让 Gemini 并行调用在回放时缺少签名。新版仅在能核验原始调用及其对应结果时恢复被拆分的批次。它还处理 Codex WebSocket 的 `response.interrupt` 竞态，无法消除所有签名或中断错误。
+[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-6) 是基于上游 v0.1.219 的可选社区版。它引入了[上游 PR #7915](https://github.com/ranxianglei/billion-context/pull/7915) 的 Gemini 回合完整性修复。重复的工具结果可能让 Gemini 并行调用在回放时缺少签名。新版仅在能核验原始调用及其对应结果时恢复被拆分的批次。它还处理 Codex WebSocket 的 `response.interrupt` 竞态，无法消除所有签名或中断错误。
 
-CloudCode 的部分请求会把整组工具结果标为 `model`。当组内只有工具结果时，`-5` 会核对原始调用、签名和结果，并在编码后再次校验。若确认签名批次被拆分且无法恢复，代理会返回不可重试的 HTTP 400。新版还通过流式计算快照摘要减少长历史的临时内存占用，大请求仍可能触及内存上限。
+部分 CloudCode 请求会把工具结果标为 `model`。`-6` 保留了 `-5` 对这种格式的支持。如果旧压缩块误将并行工具调用中带签名的首项折叠，但对应结果还在，新版会核对原始调用、结果、签名和摘要，再为这次请求恢复完整配对。确认批次被拆分且无法安全恢复时，Bili 会在本机拦截请求并返回不可重试的 HTTP 400。长历史的快照校验采用分段计算，减少临时内存占用。大请求仍可能触及内存上限。
 
-在 **Paseo daemon 主机**上使用 Node.js 22.18+ 和 npm。以下命令使用 [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-5) 中的预构建包。无需安装 Git 源码或更改全局命令。
+在 **Paseo daemon 主机**上使用 Node.js 22.18+ 和 npm。以下命令使用 [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-6) 中的预构建包。无需安装 Git 源码或更改全局命令。
 
-推荐安装 `paseo-0.1.219-5` Release 中的预构建包，避免直接安装 fork 默认分支的源码。安装包的 SHA-256 为
+推荐安装 `paseo-0.1.219-6` Release 中的预构建包，避免直接安装 fork 默认分支的源码。安装包的 SHA-256 为
 
 ```text
-915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575
+5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8
 ```
 
 以下命令会先下载到临时目录并校验 SHA-256。目标目录已存在或任一步失败时，请停止操作，保留现有安装。
@@ -21,17 +21,17 @@ CloudCode 的部分请求会把整组工具结果标为 `model`。当组内只�
 ## macOS / Linux
 
 ```sh
-prefix="$HOME/.local/share/paseo-bili/0.1.219-5"
+prefix="$HOME/.local/share/paseo-bili/0.1.219-6"
 bin="$prefix/node_modules/.bin/bili"
 (
   set -eu
   node --version
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  pkg="$tmp/billion-context-0.1.219-paseo.5.tgz"
-  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz' -o "$pkg"
+  pkg="$tmp/billion-context-0.1.219-paseo.6.tgz"
+  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-6/billion-context-0.1.219-paseo.6.tgz' -o "$pkg"
   node -e 'const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex");
-    if (hash !== "915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575") throw Error("SHA-256 mismatch")' "$pkg"
+    if (hash !== "5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8") throw Error("SHA-256 mismatch")' "$pkg"
   mkdir -p "$(dirname "$prefix")"
   mkdir "$prefix"
   npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
@@ -43,7 +43,7 @@ bin="$prefix/node_modules/.bin/bili"
 ## Windows PowerShell
 
 ```powershell
-$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-5'
+$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-6'
 $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 & {
   $ErrorActionPreference = 'Stop'
@@ -52,9 +52,9 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
   New-Item -ItemType Directory -Path $tmp | Out-Null
   try {
-    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.5.tgz'
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz' -OutFile $pkg
-    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne '915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575') { throw 'SHA-256 mismatch' }
+    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.6.tgz'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-6/billion-context-0.1.219-paseo.6.tgz' -OutFile $pkg
+    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne '5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8') { throw 'SHA-256 mismatch' }
     New-Item -ItemType Directory -Path $prefix | Out-Null
     npm.cmd install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
     if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
@@ -69,7 +69,7 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 
 上例使用 Node.js 22.18+ 运行 JS 入口。
 
-**Windows 需插件 0.2.8 或更高版本。** `-5` 尚未在 Windows 上实测。此前在 Windows 11、Paseo 0.21.5 和 Node.js 26.13 上已实测托管代理启动、插件重载后旧进程退出且仅保留一个实例、Codex `app-server` 握手和 Claude Code 参数透传。另用真实 `codex.exe` 连接本地模拟上游，验证了工具注入和回复流程。未在 Windows 上验证真实模型回答或 `agy`。Windows 不保证通过 POSIX 信号优雅退出。Claude Code 的 `--settings` 参数过长时可能超出 Windows 命令行长度限制。
+**Windows 需插件 0.2.8 或更高版本。** `-6` 尚未在 Windows 上实测。此前在 Windows 11、Paseo 0.21.5 和 Node.js 26.13 上已实测托管代理启动、插件重载后旧进程退出且仅保留一个实例、Codex `app-server` 握手和 Claude Code 参数透传。另用真实 `codex.exe` 连接本地模拟上游，验证了工具注入和回复流程。未在 Windows 上验证真实模型回答或 `agy`。Windows 不保证通过 POSIX 信号优雅退出。Claude Code 的 `--settings` 参数过长时可能超出 Windows 命令行长度限制。
 
 Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次启用 Codex 时，若使用自定义中转，上游请选择「跟随配置」。保留现有登录凭据和 API 密钥，无需改写。
 
@@ -77,7 +77,7 @@ Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次�
 
 ## 核验、启用与切回
 
-核对 `--version` 首行。兼容版应显示 `0.1.219 (67011f40)`，原版为 `0.1.219 (9c4e7d4b)`。若兼容版指纹不符，请勿切换。
+核对 `--version` 首行。兼容版应显示 `0.1.219 (fec2acb4)`，原版为 `0.1.219 (9c4e7d4b)`。若兼容版指纹不符，请勿切换。
 ### 切换前核对数据目录
 
 macOS、Linux 和 Windows 均以 `XDG_DATA_HOME` 为数据根目录。未设置时，使用运行 Paseo daemon 的用户主目录下的 `.local/share`。Windows 上的安装位置不决定数据位置。
@@ -85,9 +85,9 @@ macOS、Linux 和 Windows 均以 `XDG_DATA_HOME` 为数据根目录。未设置�
 | 构建 | 数据通道 | 默认会话目录（相对数据根目录） |
 |---|---|---|
 | 上游 v0.1.219（`9c4e7d4b`） | `main` | `billion-context/sessions` |
-| 社区版 paseo-0.1.219-5（`67011f40`） | `dev` | `billion-context-dev/sessions` |
+| 社区版 paseo-0.1.219-6（`fec2acb4`） | `dev` | `billion-context-dev/sessions` |
 
-公开版 `-1`、`-2`、`-3` 和 `-5` 均使用 `dev` 通道。`-4` 是内部候选版，未公开发布。确认新旧版本打开的是同一个 `index.db` 后，无需迁移或修改路径。保留旧入口以便切回。
+公开版 `-1`、`-2`、`-3`、`-5` 和 `-6` 均使用 `dev` 通道。`-4` 是内部候选版，未公开发布。确认新旧版本打开的是同一个 `index.db` 后，无需迁移或修改路径。保留旧入口以便切回。
 
 优先级从高到低为 `BILI_SESSIONS_DIR`、bili 配置中的 `sessions.dir`、上表默认值。托管进程继承 daemon 的环境，终端临时设置不会改变已运行的 daemon。核对主机、运行用户、程序路径、端口和监听 PID，确认该实例实际打开的 `index.db`。记录原配置、一个旧会话的压缩块数和近期请求转发量。
 
@@ -142,6 +142,10 @@ try {
 在 **设置 → 插件 → Billion Context → bili 程序** 填入安装命令打印的绝对路径，不加引号、`node` 或参数。保存后按需启动，确认同端口只有一个预期实例，检查健康、版本和实际库路径。托管启动使用 `--no-auto-update`。
 
 重开旧会话，在下一次正常使用时对照压缩块数和转发量。若原有压缩块突然变为 0、请求异常膨胀、出现 `context_length_exceeded` 或反复重连，先暂停重试，复核目录和实例。健康检查和版本号无法证明状态已接续。
+
+回滚到 `0.1.219 (67011f40)` · [paseo-0.1.219-5](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-5) · [billion-context-0.1.219-paseo.5.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz)
+
+SHA-256 `915771f3e0860d8f9bdd48da9dade30673c58ea90d61760b76d6ede7f72eb575`
 
 回滚到 `0.1.219 (6e97d5a5)` · [paseo-0.1.219-3](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-3) · [billion-context-0.1.219-paseo.3.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-3/billion-context-0.1.219-paseo.3.tgz)
 

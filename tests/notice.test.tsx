@@ -105,6 +105,12 @@ const SAMPLE_SIGNATURE_ERROR =
   + "Additional data, function call `default_api:read_file` , position 2. "
   + "Please refer to https://aistudio.google.com/docs/thought-signatures for more details.\n";
 
+const SAMPLE_SIGNED_BATCH_SPLIT =
+  '\n⚠ request failed (code 400): {"error":"acp-proxy failure: GOOGLE_SIGNED_BATCH_SPLIT",'
+  + '"detail":"GOOGLE_SIGNED_BATCH_SPLIT: a fold removed the signed first call. '
+  + 'Restore the folded batch and retry, or start a new conversation. History is preserved.",'
+  + '"retryable":false}\n';
+
 const SAMPLE_PROTECTED_END_TO_END =
   "\n📦 [ACP] Compressed m00010–m00048 → 1 block(s), ~12500 tokens saved. "
   + "Excluded 2 protected message(s) m00012, m00015 from compression range (recent/last-user zone) — "
@@ -357,6 +363,13 @@ test("transformer leaves ordinary assistant messages untouched and handles strea
     "[acp-status]\nUNCOMPRESSED — 39.3K | 62 msgs\nSorted by time\n\n  m00001 (972) text",
     `Prefix text\n${SAMPLE_SIGNATURE_ERROR}`,
     "⚠ INVALID_ARGUMENT (code 400): Some other Gemini error.",
+    `Prefix text\n${SAMPLE_SIGNED_BATCH_SPLIT}`,
+    `${SAMPLE_SIGNED_BATCH_SPLIT}Trailing reply`,
+    SAMPLE_SIGNED_BATCH_SPLIT.replace(',"retryable":false}', ',"retryable":false,"extra":1}'),
+    SAMPLE_SIGNED_BATCH_SPLIT.replace('"retryable":false', '"retryable":true'),
+    SAMPLE_SIGNED_BATCH_SPLIT.replace("(code 400)", "(code 502)"),
+    SAMPLE_SIGNED_BATCH_SPLIT.trim().slice(0, -1),
+    '⚠ request failed (code 502): {"error":"acp-proxy failure","detail":"upstream timeout"}',
     `Prefix text\n${SAMPLE_ACTIVITY_SEARCH_BLOCKS}`,
     `${SAMPLE_ACTIVITY_SEARCH_BLOCKS}Extra trailing reply`,
     `${SAMPLE_ACTIVITY_EXPAND}Extra trailing reply`,
@@ -376,6 +389,7 @@ test("transformer leaves ordinary assistant messages untouched and handles strea
     SAMPLE_WITH_MEDIA,
     SAMPLE_STATUS_UNCOMPRESSED,
     SAMPLE_SIGNATURE_ERROR,
+    SAMPLE_SIGNED_BATCH_SPLIT,
     SAMPLE_ACTIVITY_BLOCKS,
     SAMPLE_ACTIVITY_SEARCH_BLOCKS,
     SAMPLE_ACTIVITY_SEARCH_ORIGINALS,
@@ -1298,6 +1312,159 @@ test("standalone Gemini 400 thought_signature error uses concise header, expands
   assert.match(compactIos.text(), /Gemini 400 错误 · 缺少思考签名.*default_api:read_file.*位置 2/);
 });
 
+test("standalone GOOGLE_SIGNED_BATCH_SPLIT local error starts single-line collapsed, explains local interception without false claims, and toggles raw error", async (t) => {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const locale of ["zh-CN", "en"] as const) {
+      const en = locale === "en";
+      for (const compact of [false, true]) {
+        const raw = phase === "complete"
+          ? SAMPLE_SIGNED_BATCH_SPLIT.replaceAll("\n", "\r\n")
+          : SAMPLE_SIGNED_BATCH_SPLIT;
+        const { transformer, findRenderer } = mountClient(t);
+        const result = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+          item: { type: "assistant_message", text: raw },
+          phase,
+        });
+        assert.ok(result);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.equal(item.type, "plugin");
+        assert.equal(item.kind, "signature-notice");
+        assert.equal(item.version, 1);
+
+        const view = await renderPluginItem(t, item.kind, item.version, item.data, locale, {
+          compact,
+          platform: compact ? "ios" : "web",
+          omitFontSize: compact,
+          light: compact,
+          findRenderer,
+        });
+
+        // Collapsed single-line danger card, no details or raw JSON shown
+        const expectedTitle = en
+          ? "Blocked by Bili · incomplete tool signature"
+          : "Bili 已拦截 · 工具调用签名不完整";
+        assert.equal(view.buttons().length, 1);
+        const [header] = view.buttons();
+        assert.equal(header.props.accessibilityState.expanded, false);
+        assert.equal(header.props["aria-expanded"], false);
+        assert.equal(header.props.accessibilityLabel, expectedTitle);
+        assert.equal(header.findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
+        assert.equal(view.text(), expectedTitle);
+        assert.doesNotMatch(view.text(), /GOOGLE_SIGNED_BATCH_SPLIT|acp-proxy|Gemini|retryable|position|位置/);
+        assert.equal(view.tree.root.findAll((node: ReactTestInstance) => node.props.accessibilityRole === "alert").length, 0);
+
+        const rootView = view.tree.root.find((node: ReactTestInstance) => String(node.type) === "View");
+        const rootStyle = Object.assign(
+          {},
+          ...(Array.isArray(rootView.props.style) ? rootView.props.style.filter(Boolean) : [rootView.props.style]),
+        );
+        assert.equal(rootStyle.borderColor, compact ? "#c22" : "#d44");
+        const headerIcon = view.tree.root.find(
+          (node: ReactTestInstance) => String(node.type) === "Icon" && node.props.name === "AlertTriangle",
+        );
+        assert.equal(headerIcon.props.color, compact ? "#c22" : "#d44");
+
+        // Expand details: local interception, history preserved, no blind retry, restore batch or check compatible version; no false claims or fake tool/position
+        await view.pressButton(0);
+        assert.equal(view.buttons().length, 2);
+        assert.equal(view.buttons()[0].props.accessibilityState.expanded, true);
+        assert.equal(view.buttons()[1].props.accessibilityState.expanded, false);
+        assert.equal(view.buttons()[1].props["aria-expanded"], false);
+        assert.equal(view.buttons()[1].props.accessibilityLabel, en ? "Show original error" : "查看原始错误");
+        assert.equal(view.tree.root.findAll((node: ReactTestInstance) => node.props.accessibilityRole === "alert").length, 1);
+
+        const expanded = view.text();
+        if (en) {
+          assert.match(expanded, /locally without sending it upstream/i);
+          assert.match(expanded, /history is preserved/i);
+          assert.match(expanded, /missing its signed first call/i);
+          assert.match(expanded, /check for a Bili fork update or restore the folded batch before retrying/i);
+          assert.doesNotMatch(expanded, /Gemini|rejected|auto[- ]?fix|new conversation|default_api:|position|GOOGLE_SIGNED_BATCH_SPLIT|acp-proxy/i);
+          assert.doesNotMatch(expanded, /\bTool\b/);
+        } else {
+          assert.ok(
+            expanded.includes("Bili 在本机拦下了请求，会话历史已保留。压缩后，这组工具调用缺少带签名的首项。请先检查 Bili 兼容版是否有更新，或恢复对应的压缩批次，再重试。"),
+          );
+          assert.doesNotMatch(expanded, /Gemini|拒绝|自动修复|新会话|重开|default_api:|位置|GOOGLE_SIGNED_BATCH_SPLIT|acp-proxy/);
+        }
+
+        // Toggle raw error explicitly
+        await view.pressButton(1);
+        assert.equal(view.buttons()[1].props.accessibilityState.expanded, true);
+        assert.equal(view.buttons()[1].props["aria-expanded"], true);
+        assert.equal(view.buttons()[1].props.accessibilityLabel, en ? "Hide original error" : "收起原始错误");
+        const rawNodes = view.tree.root.findAll(
+          (node: ReactTestInstance) =>
+            String(node.type) === "Text"
+            && node.props.selectable === true
+            && String(node.props.children) === raw.trim(),
+        );
+        assert.equal(rawNodes.length, 1);
+
+        // Hide raw error and collapse card cleanly
+        await view.pressButton(1);
+        assert.doesNotMatch(view.text(), /GOOGLE_SIGNED_BATCH_SPLIT|acp-proxy/);
+        await view.pressButton(0);
+        assert.equal(view.buttons().length, 1);
+        assert.equal(view.text(), expectedTitle);
+      }
+    }
+  }
+});
+
+test("signature notice resets expanded and raw state when switching between upstream Gemini 400 and local GOOGLE_SIGNED_BATCH_SPLIT", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const dataFor = (text: string) => {
+    const result = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+      item: { type: "assistant_message", text },
+      phase: "complete",
+    });
+    assert.ok(result);
+    const [item] = result.items;
+    assert.equal(item.type, "plugin");
+    assert.equal(item.kind, "signature-notice");
+    assert.equal(item.version, 1);
+    return item.data;
+  };
+
+  // Start on upstream Gemini 400 (expanded by default, raw hidden), open raw
+  const view = await renderPluginItem(t, "signature-notice", 1, dataFor(SAMPLE_SIGNATURE_ERROR), "zh-CN", { findRenderer });
+  assert.equal(view.buttons().length, 2);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, true);
+  assert.equal(view.buttons()[1].props.accessibilityState.expanded, false);
+  await view.pressButton(1);
+  assert.equal(view.buttons()[1].props.accessibilityState.expanded, true);
+  assert.match(view.text(), /aistudio\.google\.com/);
+
+  // Switch to local GOOGLE_SIGNED_BATCH_SPLIT -> resets to collapsed with no upstream/raw bleed
+  await view.updateData(dataFor(SAMPLE_SIGNED_BATCH_SPLIT));
+  assert.equal(view.buttons().length, 1);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, false);
+  assert.equal(view.text(), "Bili 已拦截 · 工具调用签名不完整");
+  assert.doesNotMatch(view.text(), /Gemini|default_api:read_file|aistudio\.google\.com|GOOGLE_SIGNED_BATCH_SPLIT/);
+
+  // Expand local and open raw, then switch to another local raw variant -> resets to collapsed
+  await view.pressButton(0);
+  await view.pressButton(1);
+  assert.match(view.text(), /GOOGLE_SIGNED_BATCH_SPLIT/);
+  await view.updateData(dataFor(SAMPLE_SIGNED_BATCH_SPLIT.replaceAll("\n", "\r\n")));
+  assert.equal(view.buttons().length, 1);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, false);
+  assert.doesNotMatch(view.text(), /GOOGLE_SIGNED_BATCH_SPLIT/);
+
+  // Expand local and open raw, then switch back to upstream Gemini 400 -> resets to expanded with raw hidden
+  await view.pressButton(0);
+  await view.pressButton(1);
+  assert.match(view.text(), /GOOGLE_SIGNED_BATCH_SPLIT/);
+  await view.updateData(dataFor(SAMPLE_SIGNATURE_ERROR));
+  assert.equal(view.buttons().length, 2);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, true);
+  assert.equal(view.buttons()[1].props.accessibilityState.expanded, false);
+  assert.match(view.text(), /Gemini 400 错误 · 缺少思考签名.*default_api:read_file.*位置 2/);
+  assert.doesNotMatch(view.text(), /Bili 已拦截|GOOGLE_SIGNED_BATCH_SPLIT|aistudio\.google\.com/);
+});
+
 test("activity blocks notice summarizes compressed blocks, expands topic/nested/generation/age/count/surface/tiers, and toggles raw text", async (t) => {
   const zh = await renderNotice(t, SAMPLE_ACTIVITY_BLOCKS, "zh-CN", "streaming");
   assert.equal(zh.buttons().length, 1);
@@ -1994,6 +2161,8 @@ test("all six NoticeShell renderers align icon/text columns and row height with 
     [SAMPLE_STATUS_UNCOMPRESSED, false],
     [SAMPLE_SIGNATURE_ERROR, false],
     [SAMPLE_SIGNATURE_ERROR, true],
+    [SAMPLE_SIGNED_BATCH_SPLIT, false],
+    [SAMPLE_SIGNED_BATCH_SPLIT, true],
     [SAMPLE_ACTIVITY_BLOCKS, false],
     [SAMPLE_ACTIVITY_BLOCKS, true],
     [SAMPLE_ACTIVITY_SEARCH_BLOCKS, false],
