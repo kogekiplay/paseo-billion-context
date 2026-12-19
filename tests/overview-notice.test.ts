@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { overviewNoticeSchema, parseOverviewNotice, type OverviewNotice } from "../client/overview-notice.ts";
-import { sampleOverview } from "./fixtures/overview.ts";
+import {
+  climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
+  sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
+} from "./fixtures/overview.ts";
 
 const title = "📊 [ACP] acp_status result:";
 const sample = sampleOverview;
@@ -47,6 +50,152 @@ const pathsNotice = (requests: number | string, paths: number | string, top: str
   + "Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
 const withPaths = (overview: string, notice: string) => overview.replace("\n[/acp-status]", `\n\n${notice}\n[/acp-status]`);
 const tenPaths = Array.from({ length: 10 }, (_, index) => `/demo/${index}×2`).join(", ");
+
+test("keeps zero-block heavy starts and distinguishes completed, undated and pending native rebases", () => {
+  const at = "2032-03-04T08:34:00.123Z";
+  const rebasedAt = "2032-03-04T08:35:01.987Z";
+  for (const [line, boundary] of [
+    [completedNative, { lane: "codex", at, pendingRebase: false, rebasedAt }],
+    [completedNative.replace(rebasedAt, "?").replace("codex", "unknown lane"), { lane: "unknown lane", at, pendingRebase: false }],
+    [pendingNative, { lane: "codex", at, pendingRebase: true }],
+  ] as const) {
+    const raw = ("---\n\n" + title + "\n" + heavyOverview.replace(completedNative, line)).replaceAll("\n", "\r\n");
+    const parsed = parseOverviewNotice(raw);
+    assert.ok(parsed);
+    assert.equal(parsed.raw, raw);
+    assert.deepEqual(parsed.nativeCompaction, boundary);
+    assert.deepEqual(parsed.analysis, {
+      injects: 0, duration: "28m", startedHeavy: { tokens: "46K", messages: 32, size: "184.0KiB" },
+    });
+    assert.equal(parsed.blocks.total, 0);
+    assert.equal(parsed.ranges?.total, 3);
+    assert.equal(parsed.billed?.input, 54500);
+    assert.equal(parsed.storage, "sqlite");
+    assert.equal(parsed.pckOff, true);
+    assert.deepEqual(overviewNoticeSchema.parse(parsed), parsed);
+  }
+  const justBoundary = parseOverviewNotice(empty.replace("[/acp-status]", `\n${pendingNative}\n[/acp-status]`));
+  assert.equal(justBoundary?.nativeCompaction?.pendingRebase, true);
+  assert.equal(justBoundary?.analysis, undefined);
+});
+
+test("consumes all four verdict groups in order, retaining signed hourly rates and the falling template's reversed fields", () => {
+  for (const [line, usage] of [
+    [climbing, { trend: "climbing", inflow: "24K", drain: "12K" }],
+    [falling, { trend: "falling", inflow: "-562.75", drain: "19K" }],
+    [plateau, { trend: "plateau", inflow: "8210.25", drain: "8500" }],
+  ] as const) {
+    const raw = largeOverview.replace(startedHeavy, [startedHeavy, line, underHarvest, ready].join("\n"));
+    assert.deepEqual(parseOverviewNotice(raw)?.analysis, {
+      injects: 9, duration: "2.3h", commits: 72, tokens: "600K",
+      startedHeavy: { tokens: "46K", messages: 32, size: "184.0KiB" },
+      usage, underHarvest: { under: 2, total: 6, worstPercent: 12, at: "08:16" },
+      distillation: { ready: true, pool: "40K", threshold: "30K" },
+    });
+  }
+  assert.deepEqual(parseOverviewNotice(largeOverview.replace(startedHeavy, waiting))?.analysis?.distillation,
+    { ready: false, pool: "26K", threshold: "30K" });
+  // Rounded K labels can be equal even if the pool is just below the threshold.
+  assert.equal(parseOverviewNotice(largeOverview.replace(startedHeavy, waiting.replace("26K", "30K")))?.analysis?.distillation?.ready, false);
+  assert.equal(parseOverviewNotice(largeOverview.replace(startedHeavy, climbing.replace("24K", "13K")))?.analysis?.usage?.trend, "climbing");
+  assert.equal(parseOverviewNotice(heavyOverview.replaceAll("184.0KiB", "1.2MiB"))?.analysis?.startedHeavy?.size, "1.2MiB");
+});
+
+test("keeps positional message counts, limited block lists and non-actionable history separate from offers", () => {
+  const parsed = parseOverviewNotice(largeOverview);
+  assert.ok(parsed);
+  assert.equal(parsed.blocks.total, 68);
+  assert.equal(parsed.blocks.rows.length, 30);
+  assert.deepEqual(new Set(parsed.blocks.rows.map(row => row.tier)), new Set(["T1", "T2"]));
+  assert.deepEqual(parsed.ranges?.rows.map(({ range, count, users }) => [range, count, users]), [
+    ["m04000–m04193", 230, 3], ["m04220–m04236", 18, 1], ["m04301–m04321", 21, 2], ["m04350–m04365", 16, 1],
+  ]);
+  assert.deepEqual(parsed.uncoveredHistory, {
+    messages: 51, runs: 9, tokens: "~8.5K",
+    rows: [
+      { refs: "m03582–m03419", count: 10, tokens: "~1.5K" },
+      { refs: "m03600–m03600", count: 1, tokens: "375" },
+      { refs: "m03607–m03611", count: 5, tokens: "~1K" },
+      { refs: "m03616–m03619", count: 4, tokens: "620" },
+      { refs: "m03640–m03651", count: 12, tokens: "~2.1K" },
+    ],
+  });
+  assert.deepEqual(parsed.deadRefs, { total: 7, spans: ["m03002", "m03011–m03013", "m03018", "m03025–m03026"], more: 0 });
+  const separate = ["m01200", "m01204", "m01209", "m01220", "m01288", "m01295", "m01301"];
+  assert.deepEqual(parseOverviewNotice(largeOverview.replace(/m03002.+/, separate.join(", ")))?.deadRefs,
+    { total: 7, spans: separate, more: 0 });
+  assert.equal(parsed.pckOff, true);
+  assert.equal(parsed.storage, "sqlite");
+  assert.deepEqual(overviewNoticeSchema.parse(parsed), parsed);
+});
+
+test("supports a single uncovered run, a capped dead span list and the full diagnostic order", () => {
+  const one = uncovered.replace("51 msg(s) across 9 run(s), ~8.5K", "1 msg(s) across 1 run(s), 375")
+    .replace(/m03582.+more run\(s\)/, "m03600–m03600 (1 msgs, 375 tok)");
+  const spans = Array.from({ length: 8 }, (_, i) => `m${100000 + i * 2}`);
+  const capped = dead.replace("7 ref(s)", "12 ref(s)").replace(/m03002.+$/, spans.join(", ") + " (+2 more)");
+  const raw = withPaths(largeOverview.replace(uncovered, one).replace(dead, `${capped}\n\n${pendingNative}`), pathsNotice(1, 1, "/demo×1"));
+  const parsed = parseOverviewNotice(raw);
+  assert.deepEqual(parsed?.deadRefs, { total: 12, spans, more: 2 });
+  assert.equal(parsed?.uncoveredHistory?.runs, 1);
+  assert.equal(parsed?.nativeCompaction?.pendingRebase, true);
+  assert.equal(parsed?.unrecognizedPaths?.paths, 1);
+  for (const invalid of [
+    raw.replace("12 ref(s)", "9 ref(s)"), raw.replace(" (+2 more)", ""), raw.replace(" (+2 more)", " (+0 more)"),
+    raw.replace("m100014", "m100013"), raw.replace("m100014", "m100014, m100016"),
+    raw.replace("m100014", "m100014–m100014"), raw.replace("m100014", "m100014–m100013"),
+    raw.replace("m03600–m03600", "m03600–m03601"), raw.replace("1 msg(s) across", "2 msg(s) across"),
+  ]) assert.equal(parseOverviewNotice(invalid), undefined);
+});
+
+test("leaves altered, conflicting or truncated verdict and native compaction warnings untouched", () => {
+  for (const line of [
+    "verdict: unrecognized advice", startedHeavy + " WARNING", startedHeavy.slice(0, -1),
+    startedHeavy.replace("~46K", "~46.0K"), startedHeavy.replace("~46K", "~-5"),
+    startedHeavy.replace("32 msgs", "0 msgs"), startedHeavy.replace("32 msgs", "9007199254740992 msgs"),
+    startedHeavy.replace("184.0KiB", "184.0MB"), startedHeavy.replace("184.0KiB", "warning"),
+    [startedHeavy, startedHeavy].join("\n"), [climbing, startedHeavy].join("\n"), [climbing, falling].join("\n"),
+    [waiting, ready].join("\n"), [ready, "verdict: urgent"].join("\n"),
+    climbing.replace("24K", "Infinity"), falling.replace("19K", "-12"), plateau.replace("8210.25", "8.1K"),
+    climbing.replace("24K", "11K"), falling.replace("-562.75", "30K"), plateau.replace("8210.25", "1000"),
+    underHarvest.replace("2/6", "7/6"), underHarvest.replace("08:16", "24:10"), underHarvest.replace("12%", "51%"),
+    ready.replace("40K", "0"), waiting.replace("~1-3K", "???"), waiting.slice(0, -1),
+    ready.replace("40K", "29K"), waiting.replace("26K", "40K"),
+  ]) assert.equal(parseOverviewNotice(heavyOverview.replace(startedHeavy, line)), undefined, line);
+  for (const line of [
+    completedNative.slice(0, -1), pendingNative.slice(0, -1), completedNative + "\nWARNING",
+    pendingNative.replace("NOT yet", "already"), completedNative.replace("live refs", "all refs"),
+    completedNative.replace("2032-03-04", "2032-02-31"), completedNative.replace("08:35", "08:30"),
+    completedNative.replace("08:35", "24:35"), pendingNative.replace(".123Z", "Z"), pendingNative.replace(".123Z", ".123+00:00"),
+    completedNative.replace("codex", "example) WARNING ("), pendingNative.replace("codex", "a".repeat(100_000)),
+    pendingNative + "\n\n" + completedNative, completedNative + "\n\nPRESSURE NOTE: unknown",
+  ]) assert.equal(parseOverviewNotice(heavyOverview.replace(completedNative, line)), undefined, line.slice(0, 150));
+  assert.equal(parseOverviewNotice(heavyOverview.replace(completedNative + "\n\n", "").replace("PCK SELF", completedNative + "\n\nPCK SELF")), undefined);
+});
+
+test("passes through ambiguous history, dead refs, listings and rich-text copies", () => {
+  for (const raw of [
+    largeOverview.replace("38 more blocks", "37 more blocks"), largeOverview.replace("48 blocks", "49 blocks"),
+    largeOverview.replace("230 msgs", "0 msgs"), largeOverview.replace("230 msgs", "9007199254740992 msgs"),
+    largeOverview.replace("3 user msgs", "231 user msgs"), largeOverview.replace("91%", "92%"),
+    largeOverview.replace("m04000", "m00000"), largeOverview.replace("m04000", "m004000"),
+    largeOverview.replace("m04000–m04193", "m04193–m04000"), largeOverview.replace("m03582", "m00000"),
+    largeOverview.replace("~8.5K", "~8.51K"), largeOverview.replace("~1.5K", "1.5K"),
+    largeOverview.replace("51 msg(s)", "35 msg(s)"), largeOverview.replace("9 run(s)", "8 run(s)"),
+    largeOverview.replace(", +4 more run(s)", ""), largeOverview.replace("5 msgs, ~1K", "0 msgs, ~1K"),
+    largeOverview.replace("7 ref(s)", "6 ref(s)"), largeOverview.replace("m03011–m03013", "m03013–m03011"),
+    largeOverview.replace("m03002", "m03011"), largeOverview.replace("m03002", "m03010"),
+    largeOverview.replace("m03025–m03026", "m03999–m04000"),
+    largeOverview.replace("m03002", "m03002, m03002"), largeOverview.replace("m03002", "m00000"),
+    largeOverview.replace("m03026", "m03026 (+1 more)"), largeOverview.replace(dead, dead.slice(0, -3)),
+    largeOverview.replace(uncovered, uncovered.slice(0, -1)), largeOverview.replace(uncovered, uncovered + "\n\n" + uncovered),
+    largeOverview.replace(dead, dead + "\n\n" + dead), largeOverview.replace(dead, dead + " URGENT"),
+    largeOverview.replace(uncovered + "\n\n" + dead, dead + "\n\n" + uncovered),
+    largeOverview.replace(dead, pendingNative + "\n\n" + dead), largeOverview.replace(dead, "UNKNOWN WARNING\n\n" + dead),
+    largeOverview.replace("#5079", "[#5079](https://example.invalid/5079)"), largeOverview.replaceAll("|", "\\|"),
+    largeOverview + "\n\nPlease explain.", largeOverview.slice(0, -1),
+  ]) assert.equal(parseOverviewNotice(raw), undefined);
+});
 
 test("keeps instance totals and raw text without copying the listed paths into overview details", () => {
   for (const [base, requests, paths, top] of [

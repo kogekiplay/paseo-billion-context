@@ -14,7 +14,10 @@ import { PluginTranslationProvider, PluginTranslationRuntime } from "@getpaseo/p
 import type { FailureNotice } from "../client/failure-notice.ts";
 import type { OverviewNotice } from "../client/overview-notice.ts";
 import { sampleFailure } from "./fixtures/failure.ts";
-import { sampleOverview } from "./fixtures/overview.ts";
+import {
+  climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
+  sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
+} from "./fixtures/overview.ts";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const require = createRequire(import.meta.url);
@@ -512,6 +515,94 @@ for (const phase of ["streaming", "complete"] as const) {
     const ending = (text: string) => en ? text.replaceAll("\n", "\r\n") : text;
     const label = `${phase}, ${locale}, ${compact ? "compact" : "wide"}`;
 
+    test(`native compaction keeps reference advice, heavy start and three offers behind one line (${label})`, async t => {
+      const raw = ending(compact ? heavyOverview.replace(completedNative, pendingNative) : heavyOverview);
+      const view = await renderNotice(t, raw, locale, phase, compact);
+      const title = view.text();
+      const [header] = view.buttons();
+      assert.equal(view.buttons().length, 1);
+      assert.equal(header.props["aria-expanded"], false);
+      assert.equal(header.findAll(node => node.props.numberOfLines === 1).length, 1);
+      assert.match(title, en ? /Native compaction/ : /原生压缩/);
+      assert.match(title, compact ? (en ? /Sync pending/ : /待同步/) : (en ? /Synced/ : /已同步/));
+      assert.doesNotMatch(title, /08:34|m00401|verdict:|HOST-NATIVE|46K|\[acp-status\]/);
+      assert.match(header.props.accessibilityLabel, en ? /54,500 input tokens · 3 compressible ranges/ : /输入 54,500 token · 3 段可压缩/);
+      assert.match(header.props.accessibilityLabel, en ? /Large initial context/ : /初始上下文偏大/);
+      if (compact) assert.doesNotMatch(title, /54,500|3 段|3 compressible/);
+      await view.pressButton(0);
+      const details = view.text().slice(title.length);
+      assert.match(details, /codex.*2032-03-04 08:34:00\.123 UTC/);
+      if (compact) {
+        assert.match(details, en ? /next turn.*will expire/ : /下一轮同步.*旧编号会失效/);
+        assert.doesNotMatch(details, /08:35|已失效|have expired/);
+      } else {
+        assert.match(details, /08:35:01\.987 UTC/);
+        assert.match(details, en ? /have expired/ : /旧编号已失效/);
+        assert.doesNotMatch(details, /下一轮|next turn/);
+      }
+      assert.match(details, en ? /only the latest valid references/ : /请用最新可用编号/);
+      assert.match(details, en ? /Large initial context.*46K tokens.*32 msgs.*184.0KiB/ : /初始上下文偏大.*46K token.*32 条消息.*184.0KiB/);
+      assert.match(details, en ? /Upstream billed54,500 tokensLocal estimate60,000/ : /上游计费输入54,500 token本地估算60,000/);
+      assert.match(details, /m00401–m00408.*m00412–m00420.*m00424–m00428/);
+      assert.match(details, en ? /sqlite.*Cache keys/ : /sqlite.*缓存键/);
+      assert.doesNotMatch(details, /压缩块|Compressed blocks|HOST-NATIVE|verdict:|\[acp-status\]/);
+      assert.equal(view.buttons()[1].props["aria-expanded"], false);
+      await view.pressButton(1);
+      assert.equal(view.tree.root.findAll(node => node.props.selectable && node.props.children === raw).length, 1);
+      await view.pressButton(1);
+      await view.pressButton(0);
+      assert.equal(view.text(), title);
+    });
+
+    test(`path warning coexists with undated native compaction without disclosing paths (${label})`, async t => {
+      const raw = ending(heavyOverview.replace("codex", "unknown lane").replace("2032-03-04T08:35:01.987Z", "?")
+        .replace("\n[/acp-status]", `\n\n${pathsWarning}\n[/acp-status]`));
+      const view = await renderNotice(t, raw, locale, phase, compact);
+      const title = view.text();
+      const warnings = en ? /Unrecognized paths · Native compaction/ : /未识别路径 · 原生压缩/;
+      assert.match(title, warnings);
+      assert.match(view.buttons()[0].props.accessibilityLabel, warnings);
+      if (compact) assert.equal(title, en ? "Unrecognized paths · Native compaction" : "未识别路径 · 原生压缩");
+      await view.pressButton(0);
+      const detail = view.text().slice(title.length);
+      assert.match(detail, en ? /Unknown client.*bili has synced.*have expired/ : /未知客户端.*bili 已同步.*旧编号已失效/);
+      assert.match(detail, en ? /4 requests.*without compression/ : /4 个请求.*未压缩/);
+      assert.doesNotMatch(detail, /demo\/v1|<host>|unknown lane|\?|08:35/);
+      await view.pressButton(1);
+      assert.ok(view.text().includes(raw));
+    });
+
+    test(`uncovered runs and expired references stay distinct from four live offers (${label})`, async t => {
+      const raw = ending(largeOverview);
+      const view = await renderNotice(t, raw, locale, phase, compact);
+      const title = view.text();
+      assert.equal(view.buttons().length, 1);
+      assert.match(title, en ? /Invalid references · Uncovered history/ : /失效编号 · 未覆盖历史/);
+      assert.doesNotMatch(title, /m03|m04|constellation|\[acp-status\]/);
+      assert.match(view.buttons()[0].props.accessibilityLabel, en ? /68 blocks · 4 compressible ranges/ : /68 个压缩块 · 4 段可压缩/);
+      await view.pressButton(0);
+      const detail = view.text().slice(title.length);
+      assert.match(detail, en ? /7 references have expired.*never be compressed/ : /7 个编号已失效.*永远无法压缩/);
+      assert.match(detail, /m03002, m03011–m03013, m03018, m03025–m03026/);
+      assert.match(detail, en ? /latest valid references/ : /最新可用编号/);
+      assert.match(detail, en ? /51 msgs · 9 runs · ~8\.5K tokens.*upstream unchanged.*inspection only/ : /51 条消息 · 9 段 · ~8\.5K token.*原样发送给上游.*仅供查看/);
+      assert.match(detail, /m03582–m03419.*m03640–m03651/);
+      assert.match(detail, en ? /4 more runs/ : /另有 4 段/);
+      assert.match(detail, en ? /230 msgs.*3 user msgs.*18 msgs.*1 user msg/ : /230 条消息.*含 3 条用户消息.*18 条消息.*含 1 条用户消息/);
+      assert.match(detail, en ? /72 commits.*600K.*9 nudges.*46K.*Cache keys/ : /压缩 72 次.*600K.*提醒 9 次.*46K.*缓存键/);
+      assert.doesNotMatch(detail, /constellation 5|UNCOVERED HISTORY|DEAD REFS|PCK SELF/);
+      const candidates = view.tree.root.findAll(node => node.props.selectable && /^m\d+–m\d+$/.test(String(node.props.children)));
+      assert.deepEqual(candidates.map(node => node.props.children), ["m04000–m04193", "m04220–m04236", "m04301–m04321", "m04350–m04365"]);
+      assert.match(view.buttons()[1].props.accessibilityLabel, /26/);
+      await view.pressButton(1);
+      assert.match(view.text(), /constellation 30.*30 \/ 68/);
+      assert.equal(view.buttons()[2].props["aria-expanded"], false);
+      await view.pressButton(2);
+      assert.ok(view.text().includes(raw));
+      await view.pressButton(2);
+      assert.doesNotMatch(view.text(), /UNCOVERED HISTORY|DEAD REFS|\[acp-status\]/);
+    });
+
     test(`zero-block overview warns about unrecognized paths without disclosing them (${label})`, async t => {
       const { transformer, findRenderer } = mountClient(t);
       const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
@@ -619,6 +710,12 @@ for (const phase of ["streaming", "complete"] as const) {
       zeroOverview.replace(pathsWarning, pathsWarning + "\n\nUNKNOWN WARNING"),
       zeroOverview.replace(pathsWarning, "Unknown diagnostic\n\n" + pathsWarning),
       zeroOverview.replace("relayed byte-for-byte", "silently changed"),
+      heavyOverview.replace(startedHeavy, startedHeavy + "\nverdict: urgent follow-up"),
+      heavyOverview.replace(completedNative, pendingNative.slice(0, -1)),
+      largeOverview.replace(uncovered, uncovered + "\n\nPROTECTED MASS — additional details"),
+      largeOverview.replace(dead, dead + " WARNING"),
+      largeOverview.replace("#5079", "[#5079](https://example.invalid/5079)"),
+      largeOverview + "\n\nUser follow-up", largeOverview.slice(0, -2),
       "Inline " + firstReceipt.trim() + followingBody,
       firstReceipt.replace("Compressed", "Simulated") + followingBody,
       firstReceipt.slice(0, -4) + followingBody,
@@ -626,6 +723,32 @@ for (const phase of ["streaming", "complete"] as const) {
       firstReceipt + followingBody + syntheticReceipt + "\n",
       "Garden" + firstReceipt + "\nOrchard",
     ]) assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
+  });
+}
+
+for (const locale of ["zh-CN", "en"]) {
+  test(`shows usage rates, missed nudge targets and both distillation states in details only (${locale})`, async t => {
+    const en = locale === "en";
+    for (const [line, trend, rates] of [
+      [climbing, en ? "Usage rising" : "用量上升", /24K.*12K/],
+      [falling, en ? "Usage falling" : "用量下降", /-562\.8.*19K/],
+      [plateau, en ? "Usage steady" : "用量平稳", /8,210\.3.*8,500/],
+    ] as const) {
+      const distillation = line === climbing ? ready : waiting;
+      const diagnostics = [startedHeavy, line, underHarvest, distillation].join("\n");
+      const raw = largeOverview.replace(startedHeavy, diagnostics);
+      const view = await renderNotice(t, raw, locale);
+      assert.ok(!view.text().includes(trend));
+      await view.pressButton(0);
+      const details = view.text();
+      assert.ok(details.includes(trend));
+      assert.match(details.slice(details.indexOf(trend)), rates);
+      assert.match(details, en ? /2 of 6 recent nudges.*12% at 08:16/ : /6 次提醒.*2 次压缩量.*12%（08:16）/);
+      assert.match(details, distillation === ready
+        ? (en ? /T2 distillation ready.*40K.*30K/ : /T2 蒸馏已就绪.*40K.*30K/)
+        : (en ? /T2 distillation not ready.*26K.*30K/ : /T2 蒸馏未就绪.*26K.*30K/));
+      assert.doesNotMatch(details, /verdict:|under-harvested|\{\{/);
+    }
   });
 }
 
@@ -1880,6 +2003,8 @@ test("all six NoticeShell renderers align icon/text columns and row height with 
     [sampleFailure, true],
     [sampleOverview, false],
     [sampleOverview, true],
+    [heavyOverview, true],
+    [largeOverview, true],
   ] as const) {
     const view = await renderNotice(t, sample, "zh-CN", "complete", compact);
     const before = measure(view.tree);

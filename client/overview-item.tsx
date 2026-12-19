@@ -11,6 +11,7 @@ const DEFAULT_LIST_LIMIT = 4;
 const clampPercent = (value: number) => Math.max(0, Math.min(100, value));
 const shortHost = (surface?: string) =>
   surface ? /(?:^|\| )host=([\w.-]+(?: \d+\.\d+\.\d+(?:[-+][\w.-]+)?)?)/.exec(surface)?.[1] ?? "" : "";
+const utcTime = (iso: string) => iso.replace("T", " ").replace("Z", " UTC");
 
 function MetaLine({
   label,
@@ -77,6 +78,9 @@ function OverviewDetails({
   const badgeSize = Math.max(10, smallSize - 1);
   const monoFont = resolveMonoFont(layout?.platform);
   const formatNumber = (n: number) => n.toLocaleString(locale);
+  const formatRate = (rate: string) => rate.endsWith("K") ? rate : Number(rate).toLocaleString(locale, { maximumFractionDigits: 1 });
+  const formatMessages = (count: number) => t("activityBlockMsgs", { count, countLabel: formatNumber(count) });
+  const historyTokens = (tokens: string) => t("overviewTokens", { count: Number(tokens) || 0, tokens });
   const formatTool = (tool: string) => (tool === "exec" ? t("overviewToolExec") : tool);
   const formatDuration = (duration: string) => {
     const minutes = /^(\d+)m$/.exec(duration);
@@ -93,6 +97,8 @@ function OverviewDetails({
   const mutedStyle: TextStyle = { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted };
   const monoTextStyle: TextStyle = { ...textStyle, fontFamily: monoFont };
   const dividerStyle = [styles.divider, { borderTopColor: colors.border }];
+  const warningStyle = [styles.note, styles.section, { borderLeftColor: colors.statusWarning }];
+  const noteStyle = [noticeStyles.note, styles.wrapText, textStyle];
 
   const segments = [
     { key: "tool", label: t("overviewBreakdownTool"), tokens: data.tool.tokens, percent: clampPercent(data.tool.percent), color: colors.accent },
@@ -128,13 +134,85 @@ function OverviewDetails({
       }));
     }
   }
+  const { startedHeavy, usage, underHarvest, distillation } = data.analysis ?? {};
+  const diagnoses: string[] = [];
+  if (startedHeavy) {
+    diagnoses.push(t("overviewStartedHeavy") + " · " + t("overviewFirstRequest", {
+      tokens: startedHeavy.tokens, messages: formatMessages(startedHeavy.messages), size: startedHeavy.size,
+    }));
+  }
+  if (usage) {
+    const trends = { climbing: "overviewUsageClimbing", falling: "overviewUsageFalling", plateau: "overviewUsagePlateau" } as const;
+    diagnoses.push(t("overviewUsageRates", {
+      trend: t(trends[usage.trend]), inflow: formatRate(usage.inflow), drain: formatRate(usage.drain),
+    }));
+  }
+  if (underHarvest) {
+    diagnoses.push(t("overviewUnderHarvest", {
+      under: underHarvest.under, total: underHarvest.total, percent: underHarvest.worstPercent, time: underHarvest.at,
+    }));
+  }
+  if (distillation) {
+    diagnoses.push(t(distillation.ready ? "overviewDistillReady" : "overviewDistillWaiting", {
+      pool: distillation.pool, threshold: distillation.threshold,
+    }));
+  }
   const hasActiveNudge = data.nudge === "active";
   const hasProcess = processParts.length > 0 || hasActiveNudge;
   const hostVersion = shortHost(data.surface);
   const traffic = data.unrecognizedPaths;
+  const native = data.nativeCompaction;
+  const dead = data.deadRefs;
+  const history = data.uncoveredHistory;
+  const hiddenRuns = history ? history.runs - history.rows.length : 0;
 
   return (
     <>
+      {(native || dead) && (
+        <View style={warningStyle}>
+          {native && (
+            <>
+              <Text style={[noteStyle, noticeStyles.emphasis]}>
+                {t("overviewNativeCompaction")} · {native.lane === "unknown lane" ? t("overviewUnknownClient") : native.lane}
+              </Text>
+              <Text style={[noticeStyles.tabular, styles.wrapText, mutedStyle]}>{utcTime(native.at)}</Text>
+              <Text style={noteStyle}>
+                {native.pendingRebase ? t("overviewNativePending") : t("overviewRefsExpired", {
+                  sync: native.rebasedAt ? t("overviewNativeSyncedAt", { time: utcTime(native.rebasedAt) }) : t("overviewNativeSynced"),
+                })}
+              </Text>
+            </>
+          )}
+          {dead && (
+            <>
+              <Text style={noteStyle}>{t("overviewDeadNote", { count: dead.total, countLabel: formatNumber(dead.total) })}</Text>
+              <Text style={[styles.wrapText, monoTextStyle]}>
+                {dead.spans.join(", ")}
+                {dead.more > 0 && ` · ${t("overviewMoreSpans", { count: dead.more, countLabel: formatNumber(dead.more) })}`}
+              </Text>
+            </>
+          )}
+          <Text style={[noteStyle, noticeStyles.emphasis]}>{t("overviewLiveRefs")}</Text>
+        </View>
+      )}
+      {history && (
+        <View style={warningStyle}>
+          <Text style={[noteStyle, noticeStyles.emphasis]}>
+            {t("overviewUncoveredHistory")} · {formatMessages(history.messages)} · {t("overviewUncoveredRuns", {
+              count: history.runs, countLabel: formatNumber(history.runs),
+            })} · {historyTokens(history.tokens)}
+          </Text>
+          <Text style={noteStyle}>{t("overviewUncoveredNote")}</Text>
+          {history.rows.map(row => (
+            <Text key={row.refs} style={[styles.wrapText, noticeStyles.tabular, mutedStyle]}>
+              {row.refs} · {formatMessages(row.count)} · {historyTokens(row.tokens)}
+            </Text>
+          ))}
+          {hiddenRuns > 0 && (
+            <Text style={mutedStyle}>{t("overviewMoreRuns", { count: hiddenRuns, countLabel: formatNumber(hiddenRuns) })}</Text>
+          )}
+        </View>
+      )}
       {traffic && (
         <View style={[styles.note, { borderLeftColor: colors.statusWarning }]}>
           <Text style={[noticeStyles.note, styles.wrapText, textStyle]}>
@@ -232,9 +310,7 @@ function OverviewDetails({
                       </Text>
                     </View>
                     <Text selectable style={[noticeStyles.tabular, textStyle]}>{`${row.original} → ${row.summary}`}</Text>
-                    <Text style={[noticeStyles.tabular, mutedStyle]}>
-                      {t("activityBlockMsgs", { count: row.count, countLabel: formatNumber(row.count) })}
-                    </Text>
+                    <Text style={[noticeStyles.tabular, mutedStyle]}>{formatMessages(row.count)}</Text>
                   </View>
                   {!!row.topic && <Text selectable style={[noticeStyles.note, styles.wrapText, textStyle]}>{row.topic}</Text>}
                 </View>
@@ -278,9 +354,7 @@ function OverviewDetails({
                   <View style={styles.itemHeader}>
                     <Text selectable style={[noticeStyles.emphasis, noticeStyles.tabular, monoTextStyle]}>{row.range}</Text>
                     <Text selectable style={[noticeStyles.tabular, textStyle]}>{row.tokens}</Text>
-                    <Text style={[noticeStyles.tabular, mutedStyle]}>
-                      {t("activityBlockMsgs", { count: row.count, countLabel: formatNumber(row.count) })}
-                    </Text>
+                    <Text style={[noticeStyles.tabular, mutedStyle]}>{formatMessages(row.count)}</Text>
                   </View>
                   <Text style={[noticeStyles.note, noticeStyles.tabular, mutedStyle]}>
                     {t("overviewRangeBreakdown", { tool: row.toolPercent, text: row.textPercent })}
@@ -311,7 +385,7 @@ function OverviewDetails({
         </View>
       )}
 
-      {(hasProcess || !!data.storage || !!hostVersion) && (
+      {(hasProcess || diagnoses.length > 0 || !!data.storage || !!hostVersion) && (
         <View style={[styles.section, dividerStyle]}>
           {hasProcess && (
             <Text style={[noticeStyles.note, styles.wrapText, noticeStyles.tabular, textStyle]}>
@@ -324,6 +398,7 @@ function OverviewDetails({
               )}
             </Text>
           )}
+          {diagnoses.map(line => <Text key={line} style={noteStyle}>{line}</Text>)}
 
           {(!!data.storage || !!hostVersion) && (
             <View style={noticeStyles.metaRow}>
@@ -372,17 +447,27 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     ? t("overviewRangesShort", { count: data.ranges.total, countLabel: formatNumber(data.ranges.total) })
     : "";
 
-  const warning = data.unrecognizedPaths ? t("overviewUnrecognizedPaths") : "";
+  const warnings = [
+    data.unrecognizedPaths && t("overviewUnrecognizedPaths"),
+    data.deadRefs && t("overviewDeadRefs"),
+    data.nativeCompaction && t("overviewNativeCompaction"),
+    data.uncoveredHistory && t("overviewUncoveredHistory"),
+  ].filter(Boolean);
+  const warning = warnings.join(" · ");
+  const sync = data.nativeCompaction ? t(data.nativeCompaction.pendingRebase ? "overviewSyncPending" : "overviewSynced") : "";
+  const initial = data.analysis?.startedHeavy ? t("overviewStartedHeavy") : "";
   const title = t("overviewTitle");
-  const headerLabel = [title, warning, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
-  // Keep the warning ahead of optional counts when the header is truncated.
+  const headerLabel = [title, warning, sync, initial, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
+  // Give both warnings the full compact row. The accessible label retains all metadata.
+  const compactPair = layout?.compact && warnings.length > 1;
   const summary = warning ? (
     <>
-      {layout?.compact ? t("overviewCompactTitle") : title}
-      <Text style={[noticeStyles.warningText, { color: theme.colors.statusWarning }]}>{" · "}{warning}</Text>
+      {!compactPair && `${layout?.compact ? t("overviewCompactTitle") : title} · `}
+      <Text style={[noticeStyles.warningText, { color: theme.colors.statusWarning }]}>{warning}</Text>
+      {sync && !compactPair && ` · ${sync}`}
     </>
-  ) : [title, inputPart].filter(Boolean).join(" · ");
-  const hint = [warning && inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
+  ) : [title, initial || inputPart].filter(Boolean).join(" · ");
+  const hint = [(warning || initial) && inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
 
   return (
     <NoticeShell
