@@ -4,16 +4,18 @@
 
 > **Existing sessions? Check the sessions directory before switching.** Even builds with the same version can lose sight of earlier compression state. Fresh installs need no migration. After checking the version, skip to “Start, check and roll back”.
 
-[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-6) is an optional community fork of upstream v0.1.219. It includes the Gemini turn integrity fix from [upstream PR #7915](https://github.com/ranxianglei/billion-context/pull/7915). Duplicate tool results can leave parallel Gemini calls without signatures during replay. This build restores a split batch only when it can verify the original calls and their matching results. It also addresses a Codex WebSocket `response.interrupt` race. Other signature and interruption errors can still occur.
+[kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-7) is an optional community fork of upstream v0.1.219. It includes the Gemini turn integrity fix from [upstream PR #7915](https://github.com/ranxianglei/billion-context/pull/7915). Duplicate tool results can leave parallel Gemini calls without signatures during replay. This build restores a split batch only when it can verify the original calls and their matching results. It also addresses a Codex WebSocket `response.interrupt` race. Other signature and interruption errors can still occur.
 
-Some CloudCode requests label tool results as `model`. Build `-6` keeps the support added in `-5` for that format. If an older compressed block folded the signed first call of a parallel batch while its matching result is still present, this build checks the original call, result, signature and summary, then restores the complete pair for that request. When a split batch cannot be safely restored, Bili blocks the request locally and returns a non-retryable HTTP 400. Snapshot checks for long histories compute hashes in chunks to reduce temporary memory use. Large requests can still hit memory limits.
+Some CloudCode requests label tool results as `model`. Build `-7` keeps the support from `-5` and `-6` for that format. If an older compressed block folded the signed first call of a parallel batch while its matching result is still present, this build checks the original call, result, signature and summary, then restores the complete pair for that request. When a split batch cannot be safely restored, Bili blocks the request locally and returns a non-retryable HTTP 400. Snapshot checks for long histories compute hashes in chunks to reduce temporary memory use.
 
-Use Node.js 22.18+ and npm on the **Paseo daemon host**. The commands install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-6). These commands leave your global CLI intact and require no Git checkout.
+Build `-7` reads large Codex Responses HTTP requests one `input` item at a time. When a long session falls back from WebSocket to HTTP, Bili can compress the history without decoding the entire request into one string. If a single field, an input item or the payload prepared for forwarding still exceeds the Node.js string length limit, Bili returns HTTP 413 locally (`responses_string_too_long`, `x-bili-retryable: false`). Do not retry the same request unchanged. Large requests can still exhaust memory.
 
-We recommend the prebuilt `paseo-0.1.219-6` Release archive instead of the fork’s default branch. The archive’s SHA-256 is
+Use Node.js 22.18+ and npm on the **Paseo daemon host**. The commands install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-7). These commands leave your global CLI intact and require no Git checkout.
+
+We recommend the prebuilt `paseo-0.1.219-7` Release archive instead of the fork’s default branch. The archive’s SHA-256 is
 
 ```text
-5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8
+92e3090c3e0781748ab12c0f7324ace400c8763bef76e6e1e9a5ac58cb6e4d1f
 ```
 
 The commands download to a temporary directory and verify SHA-256 before installation. If the destination exists or any step fails, stop and keep the existing installation.
@@ -21,17 +23,17 @@ The commands download to a temporary directory and verify SHA-256 before install
 ## macOS / Linux
 
 ```sh
-prefix="$HOME/.local/share/paseo-bili/0.1.219-6"
+prefix="$HOME/.local/share/paseo-bili/0.1.219-7"
 bin="$prefix/node_modules/.bin/bili"
 (
   set -eu
   node --version
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  pkg="$tmp/billion-context-0.1.219-paseo.6.tgz"
-  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-6/billion-context-0.1.219-paseo.6.tgz' -o "$pkg"
+  pkg="$tmp/billion-context-0.1.219-paseo.7.tgz"
+  curl -fsSL 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-7/billion-context-0.1.219-paseo.7.tgz' -o "$pkg"
   node -e 'const hash = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex");
-    if (hash !== "5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8") throw Error("SHA-256 mismatch")' "$pkg"
+    if (hash !== "92e3090c3e0781748ab12c0f7324ace400c8763bef76e6e1e9a5ac58cb6e4d1f") throw Error("SHA-256 mismatch")' "$pkg"
   mkdir -p "$(dirname "$prefix")"
   mkdir "$prefix"
   npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
@@ -43,7 +45,7 @@ bin="$prefix/node_modules/.bin/bili"
 ## Windows PowerShell
 
 ```powershell
-$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-6'
+$prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-7'
 $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 & {
   $ErrorActionPreference = 'Stop'
@@ -52,9 +54,9 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
   New-Item -ItemType Directory -Path $tmp | Out-Null
   try {
-    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.6.tgz'
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-6/billion-context-0.1.219-paseo.6.tgz' -OutFile $pkg
-    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne '5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8') { throw 'SHA-256 mismatch' }
+    $pkg = Join-Path $tmp 'billion-context-0.1.219-paseo.7.tgz'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-7/billion-context-0.1.219-paseo.7.tgz' -OutFile $pkg
+    if ((Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash -ne '92e3090c3e0781748ab12c0f7324ace400c8763bef76e6e1e9a5ac58cb6e4d1f') { throw 'SHA-256 mismatch' }
     New-Item -ItemType Directory -Path $prefix | Out-Null
     npm.cmd install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$pkg"
     if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
@@ -69,7 +71,7 @@ $bin = Join-Path $prefix 'node_modules\billion-context\dist\index.js'
 
 The example uses Node.js 22.18+ to run the JS entry point.
 
-**Windows requires plugin 0.2.8 or later.** Build `-6` has not been tested on Windows. Earlier tests on Windows 11 with Paseo 0.21.5 and Node.js 26.13 confirmed managed proxy startup, a single running instance after plugin reload with the old process gone, the Codex `app-server` handshake and Claude Code argument forwarding. Tests with the actual `codex.exe` and a local mock upstream also verified tool injection and response handling. Windows testing did not cover live model replies or `agy`. Graceful shutdown via POSIX signals is not guaranteed on Windows. Very long Claude Code `--settings` arguments can exceed the Windows command-line length limit.
+**Windows requires plugin 0.2.8 or later.** Build `-7` has not been tested on Windows. Earlier tests on Windows 11 with Paseo 0.21.5 and Node.js 26.13 confirmed managed proxy startup, a single running instance after plugin reload with the old process gone, the Codex `app-server` handshake and Claude Code argument forwarding. Tests with the actual `codex.exe` and a local mock upstream also verified tool injection and response handling. Windows testing did not cover live model replies or `agy`. Graceful shutdown via POSIX signals is not guaranteed on Windows. Very long Claude Code `--settings` arguments can exceed the Windows command-line length limit.
 
 Codex and Claude Code are off by default. Enable each as needed in plugin settings. If you use a custom gateway, set Codex to follow its existing upstream configuration when first enabling it. Leave your login credentials and API keys unchanged.
 
@@ -77,7 +79,7 @@ The plugin launches native `.exe` files directly and resolves standard npm shims
 
 ## Verify, switch and roll back
 
-Check the first line of `--version`. This build reports `0.1.219 (fec2acb4)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
+Check the first line of `--version`. This build reports `0.1.219 (7f479e90)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
 ### Check the data directory before switching
 
 On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.local/share` under the home directory of the account running the Paseo daemon. The Windows installation path does not determine the data location.
@@ -85,9 +87,9 @@ On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.lo
 | Build | Data channel | Default sessions directory relative to the data root |
 |---|---|---|
 | Upstream v0.1.219 (`9c4e7d4b`) | `main` | `billion-context/sessions` |
-| Community paseo-0.1.219-6 (`fec2acb4`) | `dev` | `billion-context-dev/sessions` |
+| Community paseo-0.1.219-7 (`7f479e90`) | `dev` | `billion-context-dev/sessions` |
 
-Public builds `-1`, `-2`, `-3`, `-5` and `-6` all use the `dev` channel. Build `-4` was an internal candidate and has no public release. If both builds open the same `index.db`, no migration or path change is needed. Keep the old executable for rollback.
+Public builds `-1`, `-2`, `-3`, `-5`, `-6` and `-7` all use the `dev` channel. Build `-4` was an internal candidate and has no public release. If both builds open the same `index.db`, no migration or path change is needed. Keep the old executable for rollback.
 
 `BILI_SESSIONS_DIR` takes precedence over `sessions.dir` in the bili config, followed by the default above. The managed process inherits the daemon’s environment. Changing a terminal variable does not affect a running daemon. Check the host, account, executable, port and listening PID, then identify the `index.db` that instance actually opens. Record your settings, the block count of an existing session and its recent forwarded request sizes.
 
@@ -142,6 +144,10 @@ Replace the example with the full absolute directory path. Omit the filename, ho
 In **Settings → Plugins → Billion Context → bili executable**, paste the absolute path printed by the installation commands without quotes, `node` or arguments. Save and start if needed. Confirm a single expected instance on the same port, then check health, version and the actual database path. Managed launches use `--no-auto-update`.
 
 Reopen the old session and compare block counts and forwarded request sizes during normal use. If previously present blocks drop to zero, requests grow unexpectedly, `context_length_exceeded` appears or the client repeatedly reconnects, pause retries and recheck the directory and instance. Health and version alone cannot confirm continuity.
+
+Rollback to `0.1.219 (fec2acb4)` · [paseo-0.1.219-6](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-6) · [billion-context-0.1.219-paseo.6.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-6/billion-context-0.1.219-paseo.6.tgz)
+
+SHA-256 `5d8bfe2ac5713da33f9c760574e2b4b17cf5923fb0d1b2d4b7945cf34abf88b8`
 
 Rollback to `0.1.219 (67011f40)` · [paseo-0.1.219-5](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-5) · [billion-context-0.1.219-paseo.5.tgz](https://github.com/kogekiplay/billion-context/releases/download/paseo-0.1.219-5/billion-context-0.1.219-paseo.5.tgz)
 
