@@ -87,6 +87,57 @@ test("only accepts the exact stale-ref status paragraph once and in wire order",
   ]) assert.equal(parseOverviewNotice(raw), undefined);
 });
 
+const restores = "RETRIEVAL QUALITY — whole-block restores: 8 total";
+const quality = restores + ", 1 had a cheaper precise path available (13%)";
+
+test("keeps retrieval quality independent of other diagnostics and preserves the original overview", () => {
+  for (const [line, retrievalQuality] of [
+    [restores, { total: 8 }],
+    [quality, { total: 8, precise: 1, percent: 13 }],
+    [quality.replace("8 total", "201 total").replace("13%", "0%"), { total: 201, precise: 1, percent: 0 }],
+    [quality.replace("8 total", "1 total").replace("13%", "100%"), { total: 1, precise: 1, percent: 100 }],
+    // Upstream divides first, so (29 / 200) * 100 lands just below 14.5.
+    [quality.replace("8 total, 1", "200 total, 29").replace("13%", "14%"), { total: 200, precise: 29, percent: 14 }],
+    [restores.replace("8 total", "9007199254740991 total"), { total: Number.MAX_SAFE_INTEGER }],
+  ] as const) {
+    const raw = empty.replace("[/acp-status]", `\n${line}\n[/acp-status]`);
+    const expected = { ...parseOverviewNotice(empty), raw, retrievalQuality };
+    assert.deepEqual(parseOverviewNotice(raw), expected);
+    assert.deepEqual(overviewNoticeSchema.parse(expected), expected);
+  }
+
+  const base = withPaths(largeOverview.replace("STORAGE —", `${pendingNative}\n\n${unknownRefs}\n\nSTORAGE —`),
+    pathsNotice(1, 1, "/demo×1"));
+  const status = base.replace("STORAGE —", `${quality}\n\nSTORAGE —`);
+  const raw = `---\n\n${title}\n${status}\n`.replaceAll("\n", "\r\n");
+  assert.deepEqual(parseOverviewNotice(raw), {
+    ...parseOverviewNotice(base), raw, retrievalQuality: { total: 8, precise: 1, percent: 13 },
+  });
+});
+
+test("rejects altered, truncated, repeated or misplaced retrieval quality sections", () => {
+  for (const line of [
+    restores.slice(0, -1), quality.slice(0, -1), quality.split(" (")[0], quality.replace("available", "used"),
+    restores + " (13%)", quality + " EXTRA", quality + "\nUNKNOWN", "UNKNOWN\n\n" + quality,
+    quality + "\n\n" + restores, quality + "\n\n" + unknownRefs, quality + "\n\n" + dead,
+    quality.replace("8 total, 1", "201 total, 202").replace("13%", "100%"),
+    ...["0", "-1", "08", "8.0", "9007199254740992"].map(value => restores.replace("8 total", value + " total")),
+    ...["0", "-1", "01", "1.0", "9007199254740992"].map(value => quality.replace("1 had", value + " had")),
+    ...["0", "12", "013", "13.0", "101"].map(value => quality.replace("13%", value + "%")),
+  ]) assert.equal(parseOverviewNotice(sample.replace("STORAGE —", `${line}\n\nSTORAGE —`)), undefined, line);
+  assert.equal(parseOverviewNotice(sample.replace("PCK SELF", `${quality}\n\nPCK SELF`)), undefined);
+});
+
+test("requires paired precise counts and correctly rounded percentages in the retrieval quality schema", () => {
+  const base = parseOverviewNotice(empty);
+  for (const retrievalQuality of [
+    {}, { total: 0 }, { total: 1.5 }, { total: Number.MAX_SAFE_INTEGER + 1 }, { total: 1, extra: true },
+    { total: 8, precise: 1 }, { total: 8, percent: 13 }, { total: 8, precise: 0, percent: 0 },
+    { total: 8, precise: 1.5, percent: 19 }, { total: 8, precise: 1, percent: 12 },
+    { total: 201, precise: 202, percent: 100 }, { total: 8, precise: 1, percent: 12.5 },
+  ]) assert.equal(overviewNoticeSchema.safeParse({ ...base, retrievalQuality }).success, false, JSON.stringify(retrievalQuality));
+});
+
 test("keeps zero-block heavy starts and distinguishes completed, undated and pending native rebases", () => {
   const at = "2032-03-04T08:34:00.123Z";
   const rebasedAt = "2032-03-04T08:35:01.987Z";

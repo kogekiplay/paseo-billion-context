@@ -176,14 +176,26 @@ export function parseTrailingCompression(text: string): CompressionNotice | unde
   return { ...receipt, leadingMarkdown };
 }
 
-// A blank line separates a receipt from following prose. A single newline
-// could introduce a diagnostic continuation instead. Keep CRLFs in the slices.
+// A single line break is only safe after an initial receipt. Inside a reply
+// require the usual blank line. Keep all line endings in the original slices.
 const beforeMarkdown = /^📦 \[ACP\] Compressed .+(?=\r?\n\r?\n)/m;
+const beforeSingleBreak = /^(?:\r?\n)*📦 \[ACP\] Compressed .+(?=\r?\n(?:\*\*|\[System Error\]))/;
+const capacityError = /^(\r?\n)\[System Error\] Selected model is at capacity\. Please try a different model\.\1\1code: serverOverloaded$/;
 const possibleExample = /\b(?:examples?|samples?|quotes?|receipts?)\b(?!\.\w)|示例|样例|例如|比如|引用|回执/i;
 const possibleWarning = /📦|⚠|^[ \t]*(?:warnings?|warn|警告)[:：]/im;
+const diagnostic = /\b(?:diagnostics?|warnings?|warn|errors?|fail(?:ed|ures?)?|invalid_argument|skipped range|excluded|range truncated)\b|诊断|警告|错误|失败/i;
+
+function startsWithBoldParagraph(text: string): boolean {
+  // Accept a final line with or without its newline, or a paragraph break.
+  const title = /^\r?\n\*\*([^*\r\n\u2028\u2029]+)\*\*(?=$|\r?\n$|\r?\n\r?\n)/.exec(text)?.[1];
+  if (!title || title.trim() !== title || !prose.test(title) || title.endsWith("\\")) return false;
+  return !/^[>`"'“‘「『]/.test(title) && !codeOrQuote.test(text)
+    && !possibleExample.test(text) && !diagnostic.test(title);
+}
 
 export function parseCompressionBeforeMarkdown(text: string): CompressionNotice | undefined {
-  const line = beforeMarkdown.exec(text);
+  const paragraph = beforeMarkdown.exec(text);
+  const line = paragraph ?? beforeSingleBreak.exec(text);
   if (!line || !timestamp.test(line[0])) return;
   const prefix = text.slice(0, line.index);
   const leadingMarkdown = /^(?:\r?\n)*$/.test(prefix) ? "" : prefix;
@@ -196,5 +208,9 @@ export function parseCompressionBeforeMarkdown(text: string): CompressionNotice 
   if (!prose.test(trailingMarkdown) || otherNotice.test(trailingMarkdown) || possibleWarning.test(trailingMarkdown)) return;
   const receipt = parseCompression(text.slice(leadingMarkdown.length, end));
   if (!receipt?.foldedAt || receipt.hasOtherWarnings) return;
+  if (!paragraph && !capacityError.test(trailingMarkdown)) {
+    if (receipt.mediaCounts.length || receipt.skippedRanges || receipt.protectedGroups) return;
+    if (!startsWithBoldParagraph(trailingMarkdown)) return;
+  }
   return { ...receipt, ...(leadingMarkdown && { leadingMarkdown }), trailingMarkdown };
 }

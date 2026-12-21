@@ -93,6 +93,123 @@ test("keeps the first stamped line with its leading newlines and all following M
   }
 });
 
+test("keeps a complete bold paragraph one newline after a clean initial receipt", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const title = "**温室的花都开了！**";
+    const body = ["", "", "[Iris](https://example.invalid) blooms.  ", "", "- Check `mint`", "- Visit the pond.",
+      "", "See [notes](https://example.invalid) for `spring`.\t", ""].join(newline);
+    for (const raw of [success + stamp, newline + pair + stamp, newline.repeat(2) + batch + stamp]) {
+      for (const suffix of ["", newline, body]) {
+        const trailingMarkdown = newline + title + suffix;
+        const text = raw + trailingMarkdown;
+        assert.equal(parseCompression(text), undefined);
+        assert.equal(parseTrailingCompression(text), undefined);
+        const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+        assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+        assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+      }
+    }
+  }
+});
+
+test("a single newline never splits a partial, annotated or embedded receipt", () => {
+  const receipt = batch + stamp;
+  const title = "\n**The garden is ready!**";
+  for (let end = 0; end < receipt.length; end++) {
+    assert.equal(parseCompressionBeforeMarkdown(receipt.slice(0, end) + title), undefined, String(end));
+  }
+  for (const prefix of ["Garden\n\n", "Example:\n", "---\n", "> ", "    ", "```txt\n", receipt + "\n"]) {
+    assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + title), undefined, prefix);
+  }
+  for (const line of [
+    batch, receipt.replace("2000", "2001"), receipt + " extra", receipt + stamp,
+    ...[media(2), protection, overlap, consumed, "New warning."].map(warning => batch + " " + warning + stamp),
+  ]) assert.equal(parseCompressionBeforeMarkdown(line + title), undefined, line);
+});
+
+test("a single newline requires a whole bold prose paragraph and no diagnostic or example", () => {
+  const receipt = success + stamp;
+  for (const body of [
+    "", "Plain text", " **Garden**", "> **Garden**", "`**Garden**`", "**", "****", "**   **", "**---**",
+    "** Garden**", "**Garden **", "**Garden", "**Garden*", "***Garden***", "**Garden** and **pond**",
+    "**Garden** extra", "**Garden**\ncontinuation", "**Garden**\r\ncontinued", "**Garden\npond**",
+    "**Garden\\**", "**`grow`**", "**> Garden**", "**“Garden”**", "**Example output**", "**回执示例**",
+    "**Warning: partial**", "**Diagnostic: pending**", "**Errors: partial**", "**失败：中断**",
+    "**Compression FAILED**", "**[WARN] partial**", "**Skipped range (partial)**", "**Excluded 3 entries**",
+    "**Range truncated**", "**压缩错误**", "**INVALID_ARGUMENT**", "**Garden" + "a".repeat(20_000) + "*",
+    "**Garden**\n\n[acp-status]", "**Garden**\n\n" + receipt, "**Garden**\n\n📦 [ACP] Compre",
+    "**Garden**\n\n⚠ INVALID_ARGUMENT", "**Garden**\n\nErrors: partial", "**Garden**\n\n> Quote",
+    "**Garden**\n\n```txt\ngrow\n```", "**Garden**\n\n❌ failed",
+  ]) assert.equal(parseCompressionBeforeMarkdown("\n" + receipt + "\n" + body), undefined, body);
+});
+
+const capacityError = "[System Error] Selected model is at capacity. Please try a different model.\n\ncode: serverOverloaded";
+
+test("keeps the exact capacity error outside an initial receipt, including validated warnings", () => {
+  const warnings = [media(3), overlap, protection + anchor("mint") + truncated, media(3), consumed, media(1)];
+  for (const newline of ["\n", "\r\n"]) {
+    const trailingMarkdown = newline + capacityError.replaceAll("\n", newline);
+    for (const raw of [
+      success + stamp,
+      newline + pair + " " + [media(2), media(4)].join("; ") + stamp,
+      newline.repeat(2) + batch + " " + warnings.join("; ") + stamp,
+    ]) {
+      const text = raw + trailingMarkdown;
+      assert.equal(parseCompression(text), undefined);
+      assert.equal(parseTrailingCompression(text), undefined);
+      const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+      assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+      assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+    }
+  }
+});
+
+test("a capacity error requires a complete initial receipt with only validated warnings", () => {
+  const receipt = batch + " " + media(2) + stamp;
+  const trailing = "\n" + capacityError;
+  for (let end = 0; end < receipt.length; end++) {
+    assert.equal(parseCompressionBeforeMarkdown("\n" + receipt.slice(0, end) + trailing), undefined, String(end));
+  }
+  for (const prefix of [
+    "Garden\n\n", "Example:\n", "示例：\n\n", "---\n", "> ", "    ", "\n ", "```txt\n", receipt + "\n", receipt + "\n\n",
+  ]) assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + trailing), undefined, prefix);
+  for (const line of [
+    batch, receipt.replace("2000", "2001"), receipt.replace("01:", "24:"), receipt + " ", receipt + stamp,
+    batch + " " + media(1) + "; Unknown warning.; " + media(2) + stamp,
+    batch + " " + media(0) + stamp, batch + " " + protection.replace("2 protected", "1 protected") + stamp,
+    batch + " " + dead("m00001..m00009", "m00003") + stamp, batch + " Errors: partial" + stamp,
+  ]) assert.equal(parseCompressionBeforeMarkdown("\n" + line + trailing), undefined, line);
+});
+
+test("preserves system error text as ordinary Markdown after a blank line", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    for (const body of [capacityError, "[System Error] Selected model", "\n[System Error] Diagnostics: retry"]) {
+      const trailingMarkdown = newline.repeat(2) + body.replaceAll("\n", newline);
+      for (const raw of [success + stamp, newline + success + stamp]) {
+        const text = raw + trailingMarkdown;
+        const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+        assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+        assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+      }
+    }
+  }
+});
+
+test("never splits a partial, modified or extended single-newline capacity error", () => {
+  const prefix = "\n" + success + stamp + "\n";
+  for (let end = 0; end < capacityError.length; end++) {
+    assert.equal(parseCompressionBeforeMarkdown(prefix + capacityError.slice(0, end)), undefined, String(end));
+  }
+  for (const body of [
+    "Plain text", "Errors: partial", "Warning: pending", " " + capacityError, "> " + capacityError,
+    "Example:\n" + capacityError, "```txt\n" + capacityError + "\n```", capacityError.replace("System", "Server"),
+    capacityError.replace("capacity.", "capacity!"), capacityError.replace("serverOverloaded", "rateLimited"),
+    capacityError.replace("\n\n", "\n"), capacityError.replace("\n\n", "\n\n\n"), capacityError.replace("\n", "\r\n"),
+    capacityError + " ", capacityError + "\n", capacityError + "\nGarden", capacityError + "\nDiagnostics: retry",
+    capacityError + "\n" + capacityError, capacityError + "\n" + success + stamp,
+  ]) assert.equal(parseCompressionBeforeMarkdown(prefix + body), undefined, body);
+});
+
 test("isolates a single stamped paragraph between two Markdown sections without trimming either", () => {
   for (const newline of ["\n", "\r\n"]) {
     const leadingMarkdown = "[Garden](https://example.invalid) is **ready**.  " + newline.repeat(2);

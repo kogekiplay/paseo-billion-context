@@ -157,6 +157,13 @@ function OverviewDetails({
       pool: distillation.pool, threshold: distillation.threshold,
     }));
   }
+  if (data.retrievalQuality) {
+    const { total, precise, percent } = data.retrievalQuality;
+    const restores = t("overviewWholeBlockRestores", { count: total, countLabel: formatNumber(total) });
+    diagnoses.push(precise !== undefined && percent !== undefined
+      ? restores + " · " + t("overviewPrecisePath", { precise: formatNumber(precise), percent })
+      : restores);
+  }
   const hasActiveNudge = data.nudge === "active";
   const hasProcess = processParts.length > 0 || hasActiveNudge;
   const hostVersion = shortHost(data.surface);

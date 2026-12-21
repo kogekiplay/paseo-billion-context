@@ -96,6 +96,11 @@ export const overviewNoticeSchema = z.object({
   }).optional(),
   nativeCompaction: nativeCompaction.optional(),
   unknownRefs: z.literal(true).optional(),
+  retrievalQuality: z.strictObject({
+    total: positive, precise: positive.optional(), percent: percent.optional(),
+  }).refine(({ total, precise, percent }) => precise === undefined
+    ? percent === undefined
+    : precise <= total && percent === Math.round((precise / total) * 100)).optional(),
   storage: z.string().optional(),
   pckOff: z.boolean(),
   unrecognizedPaths: z.object({
@@ -329,6 +334,8 @@ function parseNativeCompaction(section: string): OverviewNotice["nativeCompactio
 
 const unknownRefsNotice = `FOLD BASE GENERATION MISMATCH — last compress failure: ${staleRefCause}. The refs that failed do not exist in this session's current ref space; the Compressible-ranges list above was re-derived from the current view — compress only ranges it lists. If refs keep failing, start a fresh conversation.`;
 
+const retrievalQualityLine = /^RETRIEVAL QUALITY — whole-block restores: ([1-9]\d{0,15}) total(?:, ([1-9]\d{0,15}) had a cheaper precise path available \((100|[1-9]?\d)%\))?$/;
+
 const storageModes = new Map([
   ["STORAGE — storage: sqlite (unified-only, json envelope off)", "sqlite"],
   ["STORAGE — storage: full (unified-first reads, dual-write)", "full"],
@@ -433,6 +440,14 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (parts[0] === unknownRefsNotice) {
     notice.unknownRefs = true;
     parts.shift();
+  }
+  const quality = retrievalQualityLine.exec(parts[0]);
+  if (quality) {
+    parts.shift();
+    const [, total, precise, percent] = quality;
+    notice.retrievalQuality = {
+      total: Number(total), ...(precise && { precise: Number(precise), percent: Number(percent) }),
+    };
   }
   const storage = storageModes.get(parts[0]);
   if (storage) {

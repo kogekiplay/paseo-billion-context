@@ -2569,3 +2569,309 @@ for (const phase of ["streaming", "complete"] as const) {
     }
   });
 }
+
+const gardenReceipt = "\n📦 [ACP] Compressed m84321–m84339 → 1 block(s), ~1420 tokens saved.] folded at 2035-04-17 12:34:56";
+const gardenTitle = "**Garden trial complete!**";
+const gardenBody = "\n\n[Notes](https://example.invalid/notes) for `mint`.\n\n- Basil\n- Sage\n\nSee [results](https://example.invalid/results) for `thyme`.\n";
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const newline of ["\n", "\r\n"]) {
+    const ending = newline === "\n" ? "LF" : "CRLF";
+    const raw = gardenReceipt.replaceAll("\n", newline);
+    const body = gardenBody.replaceAll("\n", newline);
+    for (const gap of [1, 2]) {
+      test(`timestamped receipt before standalone bold title (${phase}, ${gap} × ${ending})`, async t => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const trailing = newline.repeat(gap) + gardenTitle + body;
+        const text = raw + trailing;
+        const result = run({ item: { type: "assistant_message", text }, phase });
+        assert.ok(result);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.equal(item.type, "plugin");
+        assert.equal(item.kind, "compression-notice");
+        assert.equal(item.version, 1);
+        const data = findRenderer(item.kind, item.version).schema.parse(item.data) as {
+          raw: string; trailingMarkdown: string; leadingMarkdown?: string;
+        };
+        assert.equal(data.leadingMarkdown, undefined);
+        assert.equal(data.raw, raw);
+        assert.equal(data.trailingMarkdown, trailing);
+        assert.equal(data.raw + data.trailingMarkdown, text);
+        const view = await renderPluginItem(t, item.kind, item.version, data, "en", { compact: true, findRenderer });
+        for (const [expanded, original, press] of [
+          [false, false, null], [true, false, 0], [true, true, 1], [true, false, 1], [false, false, 0],
+        ] as const) {
+          if (press !== null) await view.pressButton(press);
+          const [header, toggle] = view.buttons();
+          assert.equal(header.props["aria-expanded"], expanded);
+          assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+          const markdown = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+          assert.deepEqual(markdown.map(n => n.props.children), [trailing]);
+          assert.equal(header.parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+          assert.ok(view.text().endsWith(trailing));
+          assert.equal(view.text().split(raw.trim()).length - 1, Number(original));
+        }
+      });
+    }
+
+    test(`ambiguous single newline after receipt remains Markdown (${phase}, ${ending})`, t => {
+      const { transformer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      for (const title of [
+        "Garden trial complete!", "**Garden trial complete!", "⚠ Error: trial failed",
+        gardenTitle + body + "Warning: incomplete", gardenTitle + body + raw + newline + gardenTitle,
+      ]) {
+        const text = raw + newline + title + body;
+        assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, title);
+      }
+    });
+  }
+}
+
+const mediaErrorRanges = ["m81001–m81088", "m81089–m81160", "m81161–m81224", "m81225–m81290"];
+const mediaErrorCounts = [14, 9, 5, 2];
+const mediaErrorStamp = "2036-08-19 15:42:08";
+const mediaErrorReceipt =
+  `\n📦 [ACP] Compressed ${mediaErrorRanges.join(", ")} → 4 block(s), ~142860 tokens saved. `
+  + mediaErrorCounts.map(MEDIA_WARNING).join("; ")
+  + `] folded at ${mediaErrorStamp}`;
+const overloadedHead = "[System Error] Selected model is at capacity. Please try a different model.";
+const overloadedCode = "code: serverOverloaded";
+const overloadedTail = `\n${overloadedHead}\n\n${overloadedCode}`;
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const newline of ["\n", "\r\n"]) {
+    const ending = newline === "\n" ? "LF" : "CRLF";
+    const raw = mediaErrorReceipt.replaceAll("\n", newline);
+    const trailing = overloadedTail.replaceAll("\n", newline);
+    const text = raw + trailing;
+
+    for (const locale of ["zh-CN", "en"]) {
+      const en = locale === "en";
+      for (const compact of [true, false]) {
+        const width = compact ? "352" : "775";
+        test(`4-pass media receipt before overloaded system error keeps trailing Markdown outside (${phase}, ${ending}, ${locale}, ${width})`, async t => {
+          const { transformer, findRenderer } = mountClient(t);
+          const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+          const result = run({ item: { type: "assistant_message", text }, phase });
+          assert.ok(result, `expected plugin card for ${ending} media receipt + system error`);
+          assert.equal(result.items.length, 1);
+          const [item] = result.items;
+          assert.equal(item.type, "plugin");
+          assert.equal(item.kind, "compression-notice");
+          assert.equal(item.version, 1);
+          const data = findRenderer(item.kind, item.version).schema.parse(item.data) as {
+            raw: string;
+            leadingMarkdown?: string;
+            trailingMarkdown?: string;
+            ranges: string[];
+            blocks: number;
+            tokens: number;
+            foldedAt: string;
+            mediaCounts: number[];
+            skippedRanges?: unknown;
+            protectedGroups?: unknown;
+            hasOtherWarnings: boolean;
+          };
+          assert.equal(data.leadingMarkdown, undefined);
+          assert.equal(data.raw, raw);
+          assert.equal(data.trailingMarkdown, trailing);
+          assert.equal(data.raw + data.trailingMarkdown, text);
+          assert.deepEqual(data.ranges, mediaErrorRanges);
+          assert.equal(data.blocks, 4);
+          assert.equal(data.tokens, 142860);
+          assert.equal(data.foldedAt, mediaErrorStamp);
+          assert.deepEqual(data.mediaCounts, mediaErrorCounts);
+          assert.equal(data.skippedRanges, undefined);
+          assert.equal(data.protectedGroups, undefined);
+          assert.equal(data.hasOtherWarnings, false);
+
+          const summary = en
+            ? "Compressed 4 blocks · ~142,860 tokens saved"
+            : "已压缩 4 块 · 约省 142,860 个 token";
+          const mediaHint = en ? "media kept" : "已保留媒体消息";
+          const mediaNote = en
+            ? "Some media cannot be restored after compression, so those messages were kept. Reported per pass: 14, 9, 5, 2."
+            : "部分媒体压缩后无法恢复，已保留相关消息。各次保留 14、9、5、2 条。";
+
+          for (const light of [false, true]) {
+            const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, light, findRenderer });
+            for (const [expanded, original, press] of [
+              [false, false, null], [true, false, 0], [true, true, 1], [true, false, 1], [false, false, 0],
+            ] as const) {
+              if (press !== null) await view.pressButton(press);
+              const [header, toggle] = view.buttons();
+              assert.equal(view.buttons().length, expanded ? 2 : 1);
+              assert.equal(header.props["aria-expanded"], expanded);
+              assert.equal(header.props.accessibilityLabel, `${summary} · ${mediaHint}`);
+              assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+              if (expanded) {
+                assert.equal(
+                  toggle.props.accessibilityLabel,
+                  en ? (original ? "Hide original notice" : "Show original notice") : (original ? "收起原始通知" : "查看原始通知"),
+                );
+              }
+              const markdown = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+              assert.deepEqual(markdown.map(n => n.props.children), [trailing]);
+              assert.equal(header.parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+
+              const rendered = view.text();
+              assert.ok(rendered.endsWith(trailing));
+              assert.equal(rendered.split(overloadedHead).length, 2);
+              assert.equal(rendered.split(overloadedCode).length, 2);
+              assert.ok(rendered.includes(summary));
+              if (!compact) assert.ok(rendered.includes(mediaHint));
+              else assert.ok(!rendered.slice(0, rendered.length - trailing.length).includes(mediaHint));
+
+              for (const range of mediaErrorRanges) {
+                assert.equal(rendered.split(range).length - 1, Number(expanded) + Number(original));
+              }
+              assert.equal(rendered.split(mediaErrorStamp).length - 1, Number(expanded) + Number(original));
+              assert.equal(rendered.includes(mediaNote), expanded);
+              assert.equal(rendered.includes("billion-context#1188/#2609"), original);
+              assert.equal(rendered.split(raw.trim()).length - 1, Number(original));
+              if (expanded) {
+                const rangeNodes = view.tree.root.findAll(
+                  n => String(n.type) === "Text" && n.props.selectable === true && /^m\d+–m\d+$/.test(String(n.props.children)),
+                );
+                assert.deepEqual(rangeNodes.map(n => n.props.children), mediaErrorRanges);
+              }
+              if (original) {
+                const rawNodes = view.tree.root.findAll(
+                  n => String(n.type) === "Text" && n.props.selectable === true && n.props.children === raw.trim(),
+                );
+                assert.equal(rawNodes.length, 1);
+              }
+            }
+          }
+        });
+      }
+    }
+
+    test(`ambiguous receipt before system error stays Markdown (${phase}, ${ending})`, t => {
+      const { transformer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      for (const candidate of [
+        raw.slice(0, -3) + trailing,
+        raw.replace(/\] folded at .*$/, "") + trailing,
+        raw.replace("] folded at", "; Custom synthetic warning.] folded at") + trailing,
+        `Garden${newline}${newline}${text}`,
+        `Inline ${raw.trim()}${trailing}`,
+        `${text}${newline}[acp-status]`,
+        `${text}${newline}${raw}`,
+        `${raw}${newline}⚠ Error: trial failed`,
+      ]) {
+        assert.equal(run({ item: { type: "assistant_message", text: candidate }, phase }), undefined, candidate);
+      }
+    });
+  }
+}
+
+const retrievalBase = "RETRIEVAL QUALITY — whole-block restores: 2 total";
+const retrievalPrecise = `${retrievalBase}, 1 had a cheaper precise path available (50%)`;
+const withRetrieval = (line: string, newline: string) =>
+  largeOverview.replace("STORAGE —", `${line}\n\nSTORAGE —`).replaceAll("\n", newline);
+
+for (const [variant, rqLine, expectedRq] of [
+  ["base", retrievalBase, { total: 2 }],
+  ["precise", retrievalPrecise, { total: 2, precise: 1, percent: 50 }],
+] as const) {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const locale of ["zh-CN", "en"]) {
+      const en = locale === "en";
+      const newline = en ? "\r\n" : "\n";
+      const ending = en ? "CRLF" : "LF";
+      for (const compact of [true, false]) {
+        const width = compact ? "352" : "775";
+        test(`largeOverview renders retrievalQuality (${variant}, ${phase}, ${locale}, ${ending}, ${width})`, async t => {
+          const { transformer, findRenderer } = mountClient(t);
+          const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+          const raw = withRetrieval(rqLine, newline);
+          const result = run({ item: { type: "assistant_message", text: raw }, phase });
+          assert.ok(result, `expected overview-notice for retrievalQuality ${variant}`);
+          assert.equal(result.items.length, 1);
+          const [item] = result.items;
+          assert.equal(item.type, "plugin");
+          assert.equal(item.kind, "overview-notice");
+          assert.equal(item.version, 1);
+          const data = findRenderer(item.kind, item.version).schema.parse(item.data) as OverviewNotice & {
+            retrievalQuality?: { total: number; precise?: number; percent?: number };
+          };
+          assert.equal(data.raw, raw);
+          assert.equal(data.storage, "sqlite");
+          assert.equal(data.pckOff, true);
+          assert.equal(data.blocks.total, 68);
+          assert.equal(data.ranges?.total, 4);
+          assert.deepEqual(data.retrievalQuality, expectedRq);
+
+          for (const light of [false, true]) {
+            const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, light, findRenderer });
+            const title = view.text();
+            const [header] = view.buttons();
+            assert.equal(view.buttons().length, 1);
+            assert.equal(header.props["aria-expanded"], false);
+            assert.equal(header.findAll(n => n.props.numberOfLines === 1).length, 1);
+            assert.match(title, en ? /Invalid references · Uncovered history/ : /失效编号 · 未覆盖历史/);
+            assert.doesNotMatch(title, /RETRIEVAL QUALITY|whole-block restores|cheaper precise path|整块恢复|\[acp-status\]/);
+
+            await view.pressButton(0);
+            const details = view.text().slice(title.length);
+            assert.match(
+              details,
+              en ? /(?:whole-block restores?[\s:：·—-]{0,8}2|2\s+whole-block restores?)/i : /(?:整块恢复[\s:：·—-]{0,8}2|2\s*(?:次)?整块恢复)/,
+            );
+            if (variant === "precise") {
+              assert.match(details, /(?:1[^%\n]{0,28}50%|50%[^%\n]{0,28}1)/);
+              if (!en) assert.doesNotMatch(details, /had a cheaper precise path available/);
+            } else {
+              assert.doesNotMatch(details, /50%/);
+            }
+            assert.doesNotMatch(details, /RETRIEVAL QUALITY|whole-block restores:|1 had a cheaper precise path available|\[acp-status\]/);
+            assert.match(details, en ? /sqlite.*Cache keys/ : /sqlite.*缓存键/);
+            assert.match(details, /m04000–m04193.*m04350–m04365/);
+
+            assert.equal(view.buttons()[1].props["aria-expanded"], false);
+            await view.pressButton(1);
+            assert.match(view.text(), /constellation 30.*30 \/ 68/);
+            assert.equal(view.buttons()[2].props["aria-expanded"], false);
+            await view.pressButton(2);
+            assert.equal(view.buttons()[2].props["aria-expanded"], true);
+            assert.equal(view.tree.root.findAll(n => n.props.selectable && n.props.children === raw).length, 1);
+            assert.equal(view.text().split(rqLine).length, 2);
+
+            await view.pressButton(2);
+            assert.equal(view.buttons()[2].props["aria-expanded"], false);
+            assert.doesNotMatch(view.text(), /RETRIEVAL QUALITY|whole-block restores:|1 had a cheaper precise path available|\[acp-status\]/);
+            await view.pressButton(0);
+            assert.equal(view.buttons().length, 1);
+            assert.equal(view.buttons()[0].props["aria-expanded"], false);
+            assert.equal(view.text(), title);
+          }
+        });
+      }
+    }
+  }
+}
+
+for (const phase of ["streaming", "complete"] as const) {
+  test(`malformed or misordered RETRIEVAL QUALITY sections pass through (${phase})`, t => {
+    const { transformer } = mountClient(t);
+    const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+    for (const bad of [
+      withRetrieval("RETRIEVAL QUALITY — whole-block restores: 0 total", "\n"),
+      withRetrieval(`${retrievalBase}, 0 had a cheaper precise path available (0%)`, "\n"),
+      withRetrieval(`${retrievalBase}, 3 had a cheaper precise path available (150%)`, "\n"),
+      withRetrieval(`${retrievalBase}, 1 had a cheaper precise path available (49%)`, "\n"),
+      withRetrieval(`${retrievalBase}, 1 had a cheaper precise path available`, "\n"),
+      withRetrieval(`${retrievalBase} extra`, "\n"),
+      withRetrieval(retrievalBase.slice(0, -2), "\n"),
+      withRetrieval(`${retrievalBase}\n\n${retrievalBase}`, "\n"),
+      largeOverview.replace("\n[/acp-status]", `\n\n${retrievalBase}\n[/acp-status]`),
+      largeOverview.replace(dead, `${dead}\n${retrievalBase}`),
+    ]) {
+      assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad);
+    }
+  });
+}
