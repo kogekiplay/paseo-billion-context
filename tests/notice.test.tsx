@@ -99,6 +99,27 @@ const SAMPLE_STATUS_CUSTOM_FILTER = [
   "",
 ].join("\n");
 
+const SAMPLE_STATUS_RANGES = [
+  "📊 [ACP] acp_status result:",
+  "[acp-status]",
+  "UNCOMPRESSED — 184.6K | 520 visible messages + 19 unrefed",
+  "",
+  "Sorted by size",
+  "",
+  "  m04120–m04165  (47 msgs, 35.5K (756/msg)) text",
+  "  m03810–m03940  (22 msgs, 21.4K (973/msg)) exec",
+  "  m02205–m02260  (18 msgs, 14.2K (789/msg)) read_file",
+  "  m01900–m01930  (12 msgs, 9.8K (817/msg)) default_api:read_file",
+  "  m01110  (1 msgs, 920) text",
+  "  ... and 31 more ranges",
+  "",
+  '  To fold one of the ranges above: compress({ content: "m00150–m00220 optional topic\\n<summary markdown>" })',
+  "",
+  "UNREFED MESSAGES — 19 msg(s), 7.4K (protected rows — no m-ref to cite; cannot be folded by name)",
+  "  other: 19 msg(s), 7.4K — hard protection (unrecoverable media / protectedTools)",
+  "[/acp-status]",
+].join("\n");
+
 const SAMPLE_SIGNATURE_ERROR =
   "\n⚠ INVALID_ARGUMENT (code 400): Function call is missing a thought_signature in functionCall parts. "
   + "This is required for tools to work correctly, and missing thought_signature may lead to degraded model performance. "
@@ -388,6 +409,7 @@ test("transformer leaves ordinary assistant messages untouched and handles strea
   for (const sample of [
     SAMPLE_WITH_MEDIA,
     SAMPLE_STATUS_UNCOMPRESSED,
+    SAMPLE_STATUS_RANGES,
     SAMPLE_SIGNATURE_ERROR,
     SAMPLE_SIGNED_BATCH_SPLIT,
     SAMPLE_ACTIVITY_BLOCKS,
@@ -975,9 +997,228 @@ test("acp_status renders filtered tool/percent and preserves custom tool names i
 
   const enCustom = await renderNotice(t, SAMPLE_STATUS_CUSTOM_FILTER, "en");
   assert.match(enCustom.text(), /1 uncompressed message · 4\.5K tokens · read_file \(15%\)/);
+  assert.equal(enCustom.buttons()[0].findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
   await enCustom.pressButton(0);
   assert.match(enCustom.text(), /Sorted by age · Showing 1 \/ 1 · read_file is 15% of visible tokens/);
   assert.match(enCustom.text(), /m00020.*read_file.*4\.5K/);
+
+  // Compact narrow screens keep legacy message list single-line while preserving full accessibilityLabel and raw text
+  const compactEnLegacy = await renderNotice(t, SAMPLE_STATUS_UNCOMPRESSED, "en", "complete", true);
+  assert.equal(compactEnLegacy.buttons()[0].findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
+  assert.equal(compactEnLegacy.text(), "62 uncompressed · 39.3K tokens");
+  assert.equal(compactEnLegacy.buttons()[0].props.accessibilityLabel, "62 uncompressed messages · 39.3K tokens");
+  await compactEnLegacy.pressButton(0);
+  await compactEnLegacy.pressButton(1);
+  assert.match(compactEnLegacy.text(), /7 of 62 shown\./);
+
+  const compactEnFiltered = await renderNotice(t, SAMPLE_STATUS_FILTERED, "en", "complete", true);
+  assert.equal(compactEnFiltered.buttons()[0].findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
+  assert.equal(compactEnFiltered.text(), "12 uncompressed · 16.5K tokens");
+  assert.equal(compactEnFiltered.buttons()[0].props.accessibilityLabel, "12 uncompressed messages · 16.5K tokens · exec (42%)");
+
+  const compactZhFiltered = await renderNotice(t, SAMPLE_STATUS_FILTERED, "zh-CN", "complete", true);
+  assert.equal(compactZhFiltered.buttons()[0].findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
+  assert.equal(compactZhFiltered.text(), "未压缩 12 条 · 16.5K token");
+  assert.equal(compactZhFiltered.buttons()[0].props.accessibilityLabel, "未压缩 12 条消息 · 16.5K token · 执行（42%）");
+});
+
+test("acp_status uncompressed ranges render single-line collapsed in zh-CN/en and narrow compact mode, separate visible/protected/remaining ranges, and toggle raw text", async (t) => {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const locale of ["zh-CN", "en"] as const) {
+      const en = locale === "en";
+      for (const compact of [false, true]) {
+        const raw = phase === "complete"
+          ? SAMPLE_STATUS_RANGES.replaceAll("\n", "\r\n")
+          : SAMPLE_STATUS_RANGES;
+        const { transformer, findRenderer } = mountClient(t);
+        const result = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+          item: { type: "assistant_message", text: raw },
+          phase,
+        });
+        assert.ok(result);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.equal(item.type, "plugin");
+        assert.equal(item.kind, "status-notice");
+        assert.equal(item.version, 1);
+
+        const view = await renderPluginItem(t, item.kind, item.version, item.data, locale, {
+          compact,
+          platform: compact ? "ios" : "web",
+          omitFontSize: compact,
+          light: compact,
+          findRenderer,
+        });
+
+        // Collapsed single-line header: separates visible and protected, never calls protected rows compressible, no raw English leakage
+        assert.equal(view.buttons().length, 1);
+        const [header] = view.buttons();
+        assert.equal(header.props.accessibilityState.expanded, false);
+        assert.equal(header.props["aria-expanded"], false);
+        assert.equal(header.findAll((node: ReactTestInstance) => node.props.numberOfLines === 1).length, 1);
+
+        const expectedFullLabel = en
+          ? "520 visible uncompressed messages · 184.6K tokens · 36 ranges · 19 protected"
+          : "未压缩 520 条可见消息 · 184.6K token · 36 段范围 · 19 条受保护";
+        const expectedVisibleTitle = compact
+          ? (en ? "520 visible · 184.6K tokens" : "未压缩 520 条 · 184.6K token")
+          : expectedFullLabel;
+        assert.equal(header.props.accessibilityLabel, expectedFullLabel);
+        assert.equal(view.text(), expectedVisibleTitle);
+        assert.doesNotMatch(view.text(), /539|m04120|UNCOMPRESSED|UNREFED|protectedTools|To fold|\[acp-status\]/);
+        assert.doesNotMatch(view.text(), /可压缩|compressible/i);
+
+        // Expand details: visible ranges with reported counts (47 msgs for m04120–m04165, not 46), remaining ranges, and separate protected section
+        await view.pressButton(0);
+        assert.equal(view.buttons().length, 2);
+        assert.equal(view.buttons()[0].props.accessibilityState.expanded, true);
+        assert.equal(view.buttons()[1].props.accessibilityState.expanded, false);
+        assert.equal(view.buttons()[1].props.accessibilityLabel, en ? "Show original notice" : "查看原始通知");
+
+        const expanded = view.text();
+        if (en) {
+          assert.match(expanded, /Sorted by size · 520 visible messages · 19 protected \(unrefed\)/);
+          assert.match(expanded, /Uncompressed rangesShowing 5 \/ 36/);
+          assert.match(expanded, /m04120–m0416535\.5K47 msgstext · 756\/msg/);
+          assert.match(expanded, /m03810–m0394021\.4K22 msgsexec · 973\/msg/);
+          assert.match(expanded, /m01900–m019309\.8K12 msgsdefault_api:read_file · 817\/msg/);
+          assert.match(expanded, /m011109201 msgtext/);
+          assert.match(expanded, /31 more ranges not shown/);
+          assert.match(expanded, /Protected rows \(unrefed\)19 msgs · 7\.4K/);
+          assert.match(expanded, /Protected rows have no m-ref to cite and cannot be folded by name\./);
+          assert.match(expanded, /Hard protection · 19 msgs · 7\.4KUnrecoverable media or protected tool output/);
+        } else {
+          assert.match(expanded, /按大小排序 · 可见消息 520 条 · 受保护无编号 19 条/);
+          assert.match(expanded, /未压缩范围已列 5 \/ 36 段/);
+          assert.match(expanded, /m04120–m0416535\.5K47 条消息文本 · 均 756\/条/);
+          assert.match(expanded, /m03810–m0394021\.4K22 条消息执行 · 均 973\/条/);
+          assert.match(expanded, /m01900–m019309\.8K12 条消息default_api:read_file · 均 817\/条/);
+          assert.match(expanded, /m011109201 条消息文本/);
+          assert.match(expanded, /另有 31 段范围未列出/);
+          assert.match(expanded, /受保护行（无编号）19 条 · 7\.4K/);
+          assert.match(expanded, /这些受保护行没有可引用的编号，不能按范围名称折叠。/);
+          assert.match(expanded, /硬保护 · 19 条 · 7\.4K不可恢复的媒体或受保护工具输出/);
+        }
+        assert.doesNotMatch(expanded, /46 msgs|46 条消息|To fold one of|\[acp-status\]|UNREFED MESSAGES|protectedTools/);
+        assert.doesNotMatch(expanded, /可压缩|compressible/i);
+
+        const selectableRefs = view.tree.root
+          .findAll((node: ReactTestInstance) => String(node.type) === "Text" && node.props.selectable === true)
+          .map((node) => String(node.props.children));
+        assert.ok(selectableRefs.includes("m04120–m04165"));
+        assert.ok(selectableRefs.includes("m01110"));
+
+        // Toggle original notice on and off, preserving verbatim upstream text including <summary markdown>
+        await view.pressButton(1);
+        assert.equal(view.buttons()[1].props.accessibilityState.expanded, true);
+        assert.equal(view.buttons()[1].props.accessibilityLabel, en ? "Hide original notice" : "收起原始通知");
+        const rawNodes = view.tree.root.findAll(
+          (node: ReactTestInstance) =>
+            String(node.type) === "Text"
+            && node.props.selectable === true
+            && String(node.props.children) === raw.trim(),
+        );
+        assert.equal(rawNodes.length, 1);
+        assert.ok(String(rawNodes[0].props.children).includes("<summary markdown>"));
+
+        await view.pressButton(1);
+        assert.doesNotMatch(view.text(), /To fold one of|\[acp-status\]/);
+        await view.pressButton(0);
+        assert.equal(view.buttons().length, 1);
+        assert.equal(view.text(), expectedVisibleTitle);
+      }
+    }
+  }
+});
+
+test("acp_status renders not-foldable flags, summary nodes, compress receipts, empty states, and resets when switching between messages and ranges", async (t) => {
+  const richRaw = [
+    "[acp-status]",
+    "UNCOMPRESSED — 12.6K | 5 visible messages + 8 unrefed",
+    "",
+    "Sorted by time",
+    "",
+    "  m00500–m00504  (5 msgs, 7.2K (1440/msg)) exec  ⚠ not foldable: protected zone only",
+    "",
+    '  To fold one of the ranges above: compress({ content: "m00150–m00220 optional topic\\n<summary markdown>" })',
+    "",
+    "ALREADY-COMPRESSED SUMMARY NODES — 3 node(s), 4.5K",
+    "  b1 (T1) 1.5K · b2 (T1) 1.6K",
+    '  ... and 1 more nodes (scope:"compressed" lists every block)',
+    "  These are block summaries already in the view — plain m-ref ranges do not fold them; only tier distillation (block-ID boundaries) does.",
+    '  Tier distillation is actionable now: compress({ content: "b1–b3 optional topic\\nsummary markdown..." }) merges those tier-1 blocks into one tier-2 block.',
+    "",
+    "UNREFED MESSAGES — 8 msg(s), 5.4K (protected rows — no m-ref to cite; cannot be folded by name)",
+    "  compress: 3 exchange(s), 3.1K — pinned compress receipts: 2 newest = working memory; the 1 older exchange(s) are consumed by any fold that spans their position (cite the refs on either side)",
+    "  other: 2 msg(s), 2.3K — hard protection (unrecoverable media / protectedTools)",
+    "[/acp-status]",
+  ].join("\n");
+
+  const zhRich = await renderNotice(t, richRaw, "zh-CN");
+  assert.equal(zhRich.text(), "未压缩 5 条可见消息 · 12.6K token · 1 段范围 · 8 条受保护 · 3 个摘要节点");
+  await zhRich.pressButton(0);
+  const zhText = zhRich.text();
+  assert.match(zhText, /不可折叠（仅含受保护区）/);
+  assert.match(zhText, /已压缩摘要节点3 个节点 · 4\.5K/);
+  assert.match(zhText, /b1 \(T1\) 1\.5Kb2 \(T1\) 1\.6K/);
+  assert.match(zhText, /另有 1 个节点未列出/);
+  assert.match(zhText, /当前可执行层级蒸馏。/);
+  assert.match(zhText, /压缩回执 · 3 组 · 3\.1K最新 2 组为工作记忆，较早 1 组会在跨位置折叠时并入/);
+  assert.match(zhText, /硬保护 · 2 条 · 2\.3K/);
+
+  const enRich = await renderNotice(t, richRaw, "en");
+  assert.equal(enRich.text(), "5 visible uncompressed messages · 12.6K tokens · 1 range · 8 protected · 3 summary nodes");
+  await enRich.pressButton(0);
+  const enText = enRich.text();
+  assert.match(enText, /not foldable \(protected zone only\)/);
+  assert.match(enText, /Already-compressed summary nodes3 nodes · 4\.5K/);
+  assert.match(enText, /1 more node not shown/);
+  assert.match(enText, /Tier distillation is actionable now\./);
+  assert.match(enText, /Compress receipts · 3 exchanges · 3\.1K2 newest in working memory\. 1 older exchange folds when spanned/);
+  assert.match(enText, /Hard protection · 2 msgs · 2\.3K/);
+
+  // Only-unrefed compact mobile header keeps protected count visible
+  const onlyUnrefedRaw = [
+    "[acp-status]",
+    "UNCOMPRESSED — 2.4K | 0 visible messages + 4 unrefed",
+    "",
+    "Sorted by size",
+    "",
+    "  (no raw uncompressed messages)",
+    "",
+    "UNREFED MESSAGES — 4 msg(s), 2.4K (protected rows — no m-ref to cite; cannot be folded by name)",
+    "  other: 4 msg(s), 2.4K — hard protection (unrecoverable media / protectedTools)",
+    "[/acp-status]",
+  ].join("\n");
+  const compactOnlyUnrefedZh = await renderNotice(t, onlyUnrefedRaw, "zh-CN", "complete", true);
+  assert.equal(compactOnlyUnrefedZh.text(), "4 条受保护 · 2.4K token");
+  await compactOnlyUnrefedZh.pressButton(0);
+  assert.match(compactOnlyUnrefedZh.text(), /当前没有常规未压缩消息。/);
+  assert.match(compactOnlyUnrefedZh.text(), /硬保护 · 4 条 · 2\.4K/);
+
+  // Switching between legacy message list and new ranges resets disclosure state cleanly
+  const { transformer, findRenderer } = mountClient(t);
+  const dataFor = (text: string) => {
+    const res = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform({
+      item: { type: "assistant_message", text }, phase: "complete",
+    });
+    assert.ok(res);
+    return res.items[0].data;
+  };
+  const view = await renderPluginItem(t, "status-notice", 1, dataFor(SAMPLE_STATUS_UNCOMPRESSED), "zh-CN", { findRenderer });
+  await view.pressButton(0);
+  await view.pressButton(1);
+  assert.match(view.text(), /7 of 62 shown\./);
+  await view.updateData(dataFor(SAMPLE_STATUS_RANGES));
+  assert.equal(view.buttons().length, 1);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, false);
+  assert.doesNotMatch(view.text(), /7 of 62|m00001|m04120/);
+  await view.pressButton(0);
+  assert.match(view.text(), /m04120–m04165/);
+  await view.updateData(dataFor(SAMPLE_STATUS_UNCOMPRESSED));
+  assert.equal(view.buttons().length, 1);
+  assert.equal(view.buttons()[0].props.accessibilityState.expanded, false);
+  assert.match(view.text(), /未压缩 62 条消息 · 39\.3K token/);
 });
 
 test("compression notice stays collapsed for protected groups, renders concise counts/refs/anchor/truncation without user excerpts or cross-group sums", async (t) => {
@@ -2159,6 +2400,9 @@ test("all six NoticeShell renderers align icon/text columns and row height with 
     [SAMPLE_SKIPPED_DEAD_PROTECTED, false],
     [SAMPLE_SKIPPED_DEAD_PROTECTED, true],
     [SAMPLE_STATUS_UNCOMPRESSED, false],
+    [SAMPLE_STATUS_UNCOMPRESSED, true],
+    [SAMPLE_STATUS_RANGES, false],
+    [SAMPLE_STATUS_RANGES, true],
     [SAMPLE_SIGNATURE_ERROR, false],
     [SAMPLE_SIGNATURE_ERROR, true],
     [SAMPLE_SIGNED_BATCH_SPLIT, false],

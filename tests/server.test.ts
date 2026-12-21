@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
 import { DEFAULT_SETTINGS, settingsSchema, type Settings } from "../shared/settings.ts";
-import { statusRpc } from "../shared/contracts.ts";
+import { controlRpc, statusRpc } from "../shared/contracts.ts";
 import { enabledFor, inject, overrideField, providers } from "../server/providers.ts";
-import { readMetrics } from "../server/metrics.ts";
+import { health, readMetrics } from "../server/metrics.ts";
 
 function request(fields: Partial<PluginSessionOpenRequest> = {}) {
   return {
@@ -79,9 +80,11 @@ test("ACP conversation identity uses plugin persistence or the older provider ha
 async function fixture(t: TestContext) {
   const queries: string[] = [];
   let healthy = true;
+  let timeout = false;
   const server = createServer((req, res) => {
     queries.push(req.url!);
     const endpoint = req.url?.split("?")[0].split("/").pop();
+    if (endpoint === "health" && timeout) return;
     if (endpoint === "health" && !healthy) return res.writeHead(500).end("private fixture detail");
     const reply = endpoint === "health" ? { ok: true, version: "0.1.219", pid: process.pid, instanceId: "test" }
       : endpoint === "stats" ? {
@@ -100,6 +103,7 @@ async function fixture(t: TestContext) {
   assert.ok(address && typeof address === "object");
   return {
     externalUrl: "http://127.0.0.1:" + address.port, queries,
+    timeoutHealth: () => { timeout = true; },
     setHealthy: (value: boolean) => { healthy = value; },
   };
 }
@@ -160,7 +164,8 @@ function register(t: TestContext, initial: Settings, stall = false) {
     open: (input: PluginSessionOpenRequest) => hooks.get("agent.open.before")!({ request: input }, context),
     closeAgent: () => hooks.get("agent.close.after")!({ agent: { id: "a" } }, context),
     dispose,
-    status: async () => statusRpc.output.parse(await rpc.get(statusRpc.name)!({ agentId: "a" }, context)),
+    status: async (agentId = "a") => statusRpc.output.parse(await rpc.get(statusRpc.name)!({ agentId }, context)),
+    stop: async () => controlRpc.output.parse(await rpc.get(controlRpc.name)!({ action: "stop" }, context)),
     configure: (values: Settings) => change({ status: "ready", values }),
     context,
   };
@@ -353,3 +358,120 @@ for (const failOpen of [true, false]) {
     assert.equal(input.env.CLOUD_CODE_URL, undefined);
   });
 }
+
+async function managedHook(t: TestContext, failOpen: boolean, initial = "ok") {
+  const dir = await mkdtemp(join(tmpdir(), "hook-bili-"));
+  const binary = join(dir, "bili.mjs");
+  await copyFile(new URL("./fixtures/supervised-bili.mjs", import.meta.url), binary);
+  await chmod(binary, 0o700);
+  const mode = (value: string) => writeFile(join(dir, "mode"), value);
+  await mode(initial);
+  const settings: Settings = {
+    ...DEFAULT_SETTINGS, binary, upstreamMode: "direct", codex: true, codexUpstream: "chatgpt", failOpen,
+  };
+  const app = register(t, settings);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const inputs = (phase: string) => ["antigravity", "codex"].map(provider =>
+    request({ provider, reason: "resume", agentId: phase + "-" + provider, env: { CODEX_HOME: dir } }));
+  const waitFor = async (name: string, limit: number) => {
+    const end = performance.now() + limit;
+    do {
+      const lines = (await readFile(join(dir, "events"), "utf8")).split("\n").slice(0, -1);
+      const event = lines.map(line => JSON.parse(line)).find(entry => entry.event === name);
+      if (event) return event;
+      await delay(30);
+    } while (performance.now() < end);
+    assert.fail("Missing fixture event " + name);
+  };
+  return { ...app, mode, inputs, waitFor, settings };
+}
+
+test("managed history heartbeat timeout preserves open routes", { concurrency: true }, async t => {
+  await Promise.all([false, true].map(failOpen => t.test("failOpen=" + failOpen, async child => {
+    const app = await managedHook(child, failOpen);
+    const { baseUrl, running } = await app.status();
+    assert.ok(running && baseUrl);
+    const identity = await health(baseUrl);
+    assert.ok(identity?.instanceId);
+    const history = await fetch(baseUrl + "/http", { signal: AbortSignal.timeout(35000) });
+    const reader = history.body!.getReader();
+    try {
+      assert.equal((await reader.read()).done, false);
+      await app.mode("timeout");
+      const probe = await app.waitFor("timeout", 13000);
+      const during = app.inputs("during");
+      const pending = Promise.allSettled(during.map(app.open));
+      // Only a failed scheduled heartbeat samples in-flight activity.
+      const status = await app.waitFor("status", 8500);
+      assert.equal(status.pid, identity.pid);
+      assert.equal(status.inFlight, 1);
+      assert.ok(status.at - probe.at >= 5800);
+      assert.equal((await app.status()).running, false);
+      const after = app.inputs("after");
+      const results = [...await pending, ...await Promise.allSettled(after.map(app.open))];
+      await app.mode("ok");
+      assert.deepEqual(await health(baseUrl), identity);
+      const inputs = [...during, ...after];
+      const actual = await Promise.all(inputs.map(async ({ agentId, provider }, i) => {
+        const result = results[i];
+        const launch = result.status === "rejected" ? "rejected" : provider === "codex"
+          ? result.value?.wrap?.at(-1) : result.value?.env.CLOUD_CODE_URL;
+        return { agentId, launch, route: (await app.status(agentId)).route };
+      }));
+      assert.deepEqual(actual, inputs.map(({ agentId, provider }) => ({
+        agentId, route: "injected",
+        launch: provider === "codex"
+          ? 'openai_base_url="' + baseUrl + '/bili/https://chatgpt.com/backend-api/codex"'
+          : baseUrl + "/bili/" + app.settings.target,
+      })));
+    } finally {
+      await reader.cancel();
+    }
+  })));
+});
+
+test("open rejects stale routes on proxy failure under both failOpen policies", { concurrency: true }, async t => {
+  async function checkFailure(app: ReturnType<typeof register>, settings: Settings) {
+    for (const provider of ["antigravity", "codex"]) {
+      const input = request({ provider, agentId: provider });
+      await assert.rejects(app.open(input), /Billion Context is unavailable/);
+      assert.equal((await app.status(provider)).route, "failed");
+    }
+    await app.configure({ ...settings, failOpen: true });
+    assert.equal(await app.open(request({ agentId: "fallback" })), undefined);
+    assert.equal((await app.status("fallback")).route, "failed");
+    const direct = await app.open(request({ provider: "codex", agentId: "direct" }));
+    assert.equal(direct?.wrap?.at(-1), 'openai_base_url="https://chatgpt.com/backend-api/codex"');
+    assert.equal((await app.status("direct")).route, "failed");
+  }
+  await Promise.all([
+    t.test("previously healthy external proxy times out", async child => {
+      const external = await fixture(child);
+      const settings: Settings = {
+        ...DEFAULT_SETTINGS, mode: "external", externalUrl: external.externalUrl,
+        codex: true, codexUpstream: "chatgpt", failOpen: false,
+      };
+      const app = register(child, settings);
+      assert.ok((await app.open(request()))?.env.CLOUD_CODE_URL);
+      external.timeoutHealth();
+      await checkFailure(app, settings);
+    }),
+    t.test("managed child never verified", async child => {
+      const app = await managedHook(child, false, "timeout");
+      assert.equal((await app.status()).running, false);
+      await app.waitFor("timeout", 1000);
+      await checkFailure(app, app.settings);
+    }),
+    ...["mismatch", "other-instance", "stop"].map(scenario => t.test(scenario, async child => {
+      const app = await managedHook(child, false);
+      assert.ok((await app.open(request()))?.env.CLOUD_CODE_URL);
+      if (scenario === "stop") {
+        assert.ok((await app.stop()).ok);
+        assert.ok((await app.status()).paused);
+      } else {
+        await app.mode(scenario);
+      }
+      await checkFailure(app, app.settings);
+    })),
+  ]);
+});

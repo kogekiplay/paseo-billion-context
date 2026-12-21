@@ -11,6 +11,7 @@ import { windowsBili } from "./windows.ts";
 
 const HOST = "127.0.0.1";
 const UNHEALTHY = "bili health check failed";
+const OPEN_GRACE_MS = 60_000;
 
 function externalOrigin(raw: string): string {
   const url = URL.parse(raw);
@@ -50,6 +51,7 @@ type Managed = {
   baseUrl: string;
   port: number;
   instanceId?: string;
+  verified?: { pid: number; instanceId: string; at: number };
   watch: Watchdog;
   exited: AbortController;
   stopping?: Source;
@@ -69,7 +71,10 @@ export class ProxyManager {
   private timer?: NodeJS.Timeout;
   private probing?: AbortController;
   private queue = Promise.resolve();
-  private checking?: Promise<string>;
+  private checking?: {
+    result: Promise<string>;
+    failed: ReturnType<typeof Promise.withResolvers<Managed>>;
+  };
   private restarting?: Promise<void>;
   private configuredAt?: number;
   private revision = 0;
@@ -103,6 +108,7 @@ export class ProxyManager {
   private interrupt() {
     this.revision++;
     this.configuredAt = undefined;
+    if (this.owned) this.owned.verified = undefined;
     this.cancelTimer();
     this.restarting = undefined;
     this.checking = undefined;
@@ -114,6 +120,8 @@ export class ProxyManager {
     this.requested = settings;
     // Policy-only changes must leave timers, manual pause and cooldown intact.
     if (last && last.enabled === settings.enabled && launchKey(last) === launchKey(settings)) {
+      if (this.owned) this.owned.verified = undefined;
+      this.configuredAt = undefined;
       return this.queue;
     }
     this.interrupt();
@@ -136,18 +144,58 @@ export class ProxyManager {
 
   private share(result: Promise<string>) {
     const check = result.finally(() => {
-      if (this.checking === check) this.checking = undefined;
+      if (this.checking?.result === check) this.checking = undefined;
     });
-    this.checking = check;
+    this.checking = { result: check, failed: Promise.withResolvers<Managed>() };
     return check;
   }
 
   ensure(): Promise<string> {
     const revision = this.revision;
-    return this.checking ?? this.share(this.serial(() => {
+    return this.checking?.result ?? this.share(this.serial(() => {
       if (revision !== this.revision) throw new Error("Proxy state changed");
       return this.check("ensure");
     }));
+  }
+
+  private live(owned: Managed) {
+    return this.owned === owned && !owned.stopping && !owned.exited.signal.aborted
+      && !owned.child.killed && owned.child.exitCode === null && owned.child.signalCode === null
+      && this.port === owned.port && this.state.baseUrl === owned.baseUrl;
+  }
+
+  private canReuse(owned: Managed) {
+    const verified = owned.verified;
+    // Only a timeout leaves a verification attached to an unhealthy child.
+    return !this.state.running && !!verified && this.live(owned)
+      && verified.pid === owned.child.pid && verified.instanceId === owned.instanceId
+      && now() - verified.at <= OPEN_GRACE_MS;
+  }
+
+  async routeForOpen(allowTimeout: boolean) {
+    const revision = this.revision;
+    const settings = this.requested;
+    let result: string | Managed;
+    // Join a newer probe even if the previous one timed out. It may already
+    // have observed a different listener or a hard network error.
+    if (allowTimeout && !this.probing && this.owned && this.canReuse(this.owned)) {
+      result = this.owned;
+    } else {
+      const strict = this.ensure();
+      result = allowTimeout && this.checking
+        ? await Promise.race([strict, this.checking.failed.promise])
+        : await strict;
+    }
+    // Recheck after the host config RPC and any asynchronous CLI setup. A
+    // replacement child can listen on exactly the same pinned port.
+    const owned = typeof result === "string" ? this.owned : result;
+    const baseUrl = typeof result === "string" ? result : result.baseUrl;
+    const isCurrent = () => revision === this.revision && settings === this.requested
+      && !!settings?.enabled && !this.disposed && !this.state.paused && this.state.baseUrl === baseUrl
+      && (settings.mode === "external" ? this.state.running
+        : !!owned && this.live(owned) && (this.state.running || (allowTimeout && this.canReuse(owned))));
+    if (!isCurrent()) throw new Error(UNHEALTHY);
+    return { baseUrl, isCurrent };
   }
 
   control(action: "start" | "stop" | "restart"): Promise<void> {
@@ -282,6 +330,7 @@ export class ProxyManager {
         const recovered = !this.state.running;
         if (owned) {
           owned.instanceId = result.instanceId;
+          owned.verified = { pid: result.pid, instanceId: result.instanceId, at: now() };
           owned.watch.healthy();
           this.budget.healthy(now());
           // Pin only the first verified auto port. Live ACP clients retain it.
@@ -308,6 +357,12 @@ export class ProxyManager {
       this.state.error = UNHEALTHY;
       this.budget.unhealthy();
       if (watch) watch.failures++;
+      if (owned) {
+        // A heartbeat can spend another full probe deadline reading /status.
+        // Let opens decide now, leaving strict ensure and supervision intact.
+        if (kind !== "timeout") owned.verified = undefined;
+        this.checking?.failed.resolve(owned);
+      }
       let stalled = false;
       if (watch && source === "timer") {
         if (!confirming) watch.scheduledFailures++;

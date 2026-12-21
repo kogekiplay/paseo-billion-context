@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer, type RequestListener } from "node:http";
+import { createServer, type RequestListener, type ServerResponse } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import contribute from "../index.server.ts";
 import { health } from "../server/metrics.ts";
 import { ProxyManager } from "../server/proxy.ts";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
@@ -31,6 +36,201 @@ async function serve(t: TestContext, listener: RequestListener) {
   assert.ok(address && typeof address !== "string");
   return `http://127.0.0.1:${address.port}`;
 }
+
+// Keep health and status independently controllable without a real child.
+function simulated(t: TestContext, intervalMs = 60_000) {
+  const proxy = new ProxyManager({ intervalMs, healthTimeoutMs: 200, drainMs: 0 });
+  const fixture = {
+    mode: "ok",
+    probe: Promise.withResolvers<void>(),
+    status: Promise.withResolvers<ServerResponse>(),
+    pid: 1000,
+    closeListener: () => {},
+    exit: () => {},
+  };
+  const spawn = t.mock.method(childProcess, "spawn", (_command: string, args: string[]) => {
+    const pid = ++fixture.pid;
+    const server = createServer((req, res) => {
+      if (req.url === "/__bili/status") return fixture.status.resolve(res);
+      if (fixture.mode === "timeout") return fixture.probe.resolve();
+      if (fixture.mode === "network") return res.destroy();
+      if (fixture.mode === "invalid") return res.end("{}");
+      res.end(JSON.stringify({
+        ok: true, version: "test", pid: fixture.mode === "pid" ? 42 : pid,
+        instanceId: fixture.mode === "instance" ? "other" : "verified",
+      }));
+    });
+    server.listen(Number(args[args.indexOf("--port") + 1]), "127.0.0.1");
+    const child = new EventEmitter();
+    fixture.closeListener = () => server.close();
+    fixture.exit = () => {
+      server.close();
+      child.emit("exit", 0, null);
+    };
+    return Object.assign(child, {
+      pid, exitCode: null, signalCode: null, kill: fixture.exit,
+    });
+  });
+  syncBuiltinESMExports();
+  t.after(async () => {
+    await proxy.dispose();
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { proxy, fixture };
+}
+
+test("open route survives direct timeout without changing strict ensure or refreshing its age", async t => {
+  const { proxy, fixture } = simulated(t);
+  await proxy.configure(settings);
+  const url = await proxy.ensure();
+  fixture.mode = "timeout";
+  const open = proxy.routeForOpen(true);
+  const strict = proxy.ensure();
+  assert.equal(strict, proxy.ensure());
+  await assert.rejects(strict, /health check failed/);
+  const route = await open;
+  assert.equal(route.baseUrl, url);
+  assert.equal(proxy.snapshot().running, false);
+  assert.equal(proxy.snapshot().error, "bili health check failed");
+  await assert.rejects(proxy.routeForOpen(false));
+  assert.equal((await proxy.routeForOpen(true)).baseUrl, url);
+  const later = performance.now() + 60_001;
+  t.mock.method(performance, "now", () => later);
+  assert.equal(route.isCurrent(), false);
+  await assert.rejects(proxy.routeForOpen(true));
+});
+
+test("open route joins a heartbeat and returns on timeout before the watchdog receives status",
+  { timeout: 4000 }, async t => {
+    const { proxy, fixture } = simulated(t, 50);
+    await proxy.configure(settings);
+    const url = await proxy.ensure();
+    fixture.mode = "timeout";
+    await fixture.probe.promise;
+    const joined = proxy.routeForOpen(true);
+    let finished = false;
+    const strict = assert.rejects(proxy.ensure(), /health check failed/).finally(() => { finished = true; });
+    const status = await fixture.status.promise;
+    assert.equal((await joined).baseUrl, url);
+    assert.equal((await proxy.routeForOpen(true)).baseUrl, url);
+    assert.equal(finished, false);
+    assert.equal(proxy.snapshot().running, false);
+    status.end('{"inFlight":1}');
+    await strict;
+    assert.equal((await proxy.routeForOpen(true)).baseUrl, url);
+    await proxy.configure({ ...settings, failOpen: false });
+    await assert.rejects(proxy.routeForOpen(true));
+  });
+
+for (const mode of ["pid", "instance", "invalid", "network", "refused"]) {
+  test("open route rejects " + mode + " failure and revokes earlier verification", async t => {
+    const { proxy, fixture } = simulated(t);
+    await proxy.configure(settings);
+    const route = await proxy.routeForOpen(true);
+    if (mode === "refused") fixture.closeListener();
+    fixture.mode = mode;
+    await assert.rejects(proxy.routeForOpen(true));
+    assert.equal(route.isCurrent(), false);
+    fixture.mode = "timeout";
+    await assert.rejects(proxy.control("start"));
+    await assert.rejects(proxy.routeForOpen(true));
+  });
+}
+
+test("open route rejects a first timeout, an exited child and a previously healthy external proxy", async t => {
+  const { proxy, fixture } = simulated(t);
+  fixture.mode = "timeout";
+  await proxy.configure(settings);
+  await assert.rejects(proxy.routeForOpen(true));
+  fixture.mode = "ok";
+  await proxy.control("start");
+  fixture.mode = "timeout";
+  const managed = await proxy.routeForOpen(true);
+  fixture.exit();
+  assert.equal(managed.isCurrent(), false);
+  await assert.rejects(proxy.routeForOpen(true));
+
+  let timeout = false;
+  const externalUrl = await serve(t, (_, res) => {
+    if (!timeout) res.end(JSON.stringify({ ok: true, version: "test", pid: 1, instanceId: "external" }));
+  });
+  await proxy.configure({ ...settings, mode: "external", externalUrl });
+  const external = await proxy.routeForOpen(true);
+  timeout = true;
+  await assert.rejects(proxy.routeForOpen(true));
+  assert.equal(external.isCurrent(), false);
+});
+
+test("open route cannot survive replacement on the same port, stop or disable", async t => {
+  const { proxy, fixture } = simulated(t);
+  await proxy.configure(settings);
+  const first = await proxy.ensure();
+  fixture.mode = "timeout";
+  const route = await proxy.routeForOpen(true);
+  fixture.mode = "ok";
+  const restart = proxy.control("restart");
+  assert.equal(route.isCurrent(), false);
+  await restart;
+  const next = await proxy.routeForOpen(true);
+  assert.equal(next.baseUrl, first);
+  assert.equal(route.isCurrent(), false);
+  await proxy.control("stop");
+  assert.equal(next.isCurrent(), false);
+  await assert.rejects(proxy.routeForOpen(true), /stopped/);
+  await proxy.configure({ ...settings, enabled: false });
+  await assert.rejects(proxy.routeForOpen(true), /disabled/);
+});
+
+test("open route cancellation cannot silently bypass failOpen=false", { timeout: 4000 }, async t => {
+  const externalUrl = await serve(t, (_, res) => {
+    res.end(JSON.stringify({ ok: true, version: "test", pid: 1, instanceId: "external" }));
+  });
+  const values = { ...settings, mode: "external" as const, externalUrl, codex: true, failOpen: false };
+  type Hook = (event: unknown, context: unknown) => Promise<unknown>;
+  for (const reason of ["abort", "close", "disable", "dispose", "deadline"]) {
+    const hooks = new Map<string, Hook>();
+    let change!: (state: { status: string; values: typeof values }) => Promise<void>;
+    const dispose = contribute({
+      registerSettings: () => ({
+        subscribe: (fn: typeof change) => { change = fn; return () => {}; },
+        read: async () => ({ status: "ready", values }),
+      }),
+      addHook: (name: string, handler: Hook) => {
+        hooks.set(name, handler);
+        return () => hooks.delete(name);
+      },
+      handle: () => {},
+    } as unknown as PluginServerContext);
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const config = Promise.withResolvers<unknown>();
+    const context = {
+      signal: controller.signal,
+      paseo: { config: { get() { started.resolve(); return config.promise; } } },
+    };
+    const request = { provider: "codex", purpose: "interactive", agentId: "test", env: {} };
+    const original = structuredClone(request);
+    if (reason === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const pending = hooks.get("agent.open.before")!({ request }, context);
+      const rejected = assert.rejects(pending, /Billion Context is unavailable/, reason);
+      await started.promise;
+      if (reason === "abort") controller.abort();
+      if (reason === "close") await hooks.get("agent.close.after")!({ agent: { id: "test" } }, context);
+      if (reason === "disable") await change({ status: "ready", values: { ...values, enabled: false, failOpen: true } });
+      if (reason === "dispose") await dispose();
+      if (reason === "deadline") t.mock.timers.tick(8000);
+      await rejected;
+      config.resolve({ config: { providers: {} } });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(request, original);
+    } finally {
+      if (reason === "deadline") t.mock.timers.reset();
+      if (reason !== "dispose") await dispose();
+    }
+  }
+});
 
 test("managed starts once for concurrent opens, keeps the port and respects manual stop", async (t) => {
   const proxy = manager(t);

@@ -598,18 +598,298 @@ const noteKeys = {
   protected: "statusNoteProtected",
 } as const;
 
+const notFoldableKeys = {
+  unresolvable: "statusRangesNotFoldableUnresolvable",
+  "protected-zone": "statusRangesNotFoldableProtected",
+  split: "statusRangesNotFoldableSplit",
+  "nothing-new": "statusRangesNotFoldableNothing",
+} as const;
+
 export function StatusNoticeItem({ item, theme, layout }: PluginTimelineItemProps<StatusNotice>) {
   const { data } = item;
   const { t, locale } = useTranslation(messages);
   const { colors } = theme;
   const smallSize = theme.fontSize?.sm ?? 12;
+  const detailLineHeight = Math.round(smallSize * 1.45);
   const monoFont = resolveMonoFont(layout?.platform);
   const formatNumber = (n: number) => n.toLocaleString(locale);
   const formatTool = (tool: string) =>
     tool === "text" ? t("statusToolText") : tool === "exec" ? t("statusToolExec") : tool;
 
+  if ("kind" in data) {
+    const totalRanges = data.ranges.length + data.moreRanges;
+    const isEmpty = data.visible === 0 && data.unrefedCount === 0 && !data.summaryNodes;
+    const wideSummary = isEmpty
+      ? t("statusRangesEmptySummary")
+      : data.visible > 0
+        ? t("statusRangesSummary", {
+          count: data.visible,
+          visible: formatNumber(data.visible),
+          tokens: data.tokens,
+        })
+        : t("statusRangesNoPlainSummary", { tokens: data.tokens });
+    const compactSummary = isEmpty
+      ? t("statusRangesEmptySummary")
+      : data.visible > 0
+        ? t("statusRangesSummaryCompact", {
+          count: data.visible,
+          visible: formatNumber(data.visible),
+          tokens: data.tokens,
+        })
+        : data.unrefedCount > 0
+          ? t("statusRangesProtectedCompact", {
+            count: data.unrefedCount,
+            countLabel: formatNumber(data.unrefedCount),
+            tokens: data.tokens,
+          })
+          : t("statusRangesNoPlainSummary", { tokens: data.tokens });
+    const rangesHint = totalRanges > 0
+      ? t("statusRangesCountHint", { count: totalRanges, countLabel: formatNumber(totalRanges) })
+      : "";
+    const protectedHint = data.unrefedCount > 0
+      ? t("statusRangesProtectedHint", { count: data.unrefedCount, countLabel: formatNumber(data.unrefedCount) })
+      : "";
+    const summaryNodesHint = data.summaryNodes
+      ? t("statusRangesSummaryNodesHint", {
+        count: data.summaryNodes.total,
+        countLabel: formatNumber(data.summaryNodes.total),
+      })
+      : "";
+    const fullHint = [rangesHint, protectedHint, summaryNodesHint].filter(Boolean).join(" · ");
+    const headerLabel = [wideSummary, fullHint].filter(Boolean).join(" · ");
+    const detailTextStyle = { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground };
+    const mutedTextStyle = { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted };
+    const monoTextStyle = { ...detailTextStyle, fontFamily: monoFont };
+
+    return (
+      <NoticeShell
+        key={`ranges:${data.raw}`}
+        theme={theme}
+        layout={layout}
+        icon="List"
+        singleLine
+        summary={layout?.compact ? compactSummary : wideSummary}
+        hint={layout?.compact ? "" : fullHint}
+        headerLabel={headerLabel}
+        raw={data.raw}
+        renderDetails={() => {
+          const metaParts = [
+            data.sort ? t(sortKeys[data.sort]) : "",
+            data.visible > 0
+              ? t("statusRangesVisibleMeta", { count: data.visible, countLabel: formatNumber(data.visible) })
+              : "",
+            data.unrefedCount > 0
+              ? t("statusRangesProtectedMeta", {
+                count: data.unrefedCount,
+                countLabel: formatNumber(data.unrefedCount),
+              })
+              : "",
+          ].filter(Boolean);
+
+          const compress = data.unrefed?.compress;
+          const compressDetail = !compress
+            ? ""
+            : compress.newest === undefined || compress.aged === undefined
+              ? t("statusUnrefedCompressPinned")
+              : compress.aged === 0
+                ? t("statusUnrefedCompressAllWorking")
+                : compress.newest > 0
+                  ? t("statusUnrefedCompressMixed", {
+                    count: compress.aged,
+                    newestLabel: formatNumber(compress.newest),
+                    agedLabel: formatNumber(compress.aged),
+                  })
+                  : t("statusUnrefedCompressAgedOnly", {
+                    count: compress.aged,
+                    agedLabel: formatNumber(compress.aged),
+                  });
+
+          return (
+            <>
+              {metaParts.length > 0 && (
+                <Text style={[styles.note, styles.tabular, mutedTextStyle]}>
+                  {metaParts.join(" · ")}
+                </Text>
+              )}
+
+              {isEmpty ? (
+                <Text style={[styles.note, mutedTextStyle]}>{t("statusRangesEmptyNote")}</Text>
+              ) : data.visible === 0 ? (
+                <Text style={[styles.note, mutedTextStyle]}>{t("statusRangesNoPlainNote")}</Text>
+              ) : (
+                <View style={styles.statusSection}>
+                  <View style={styles.statusSectionHeader}>
+                    <Text style={[styles.statusSectionHeading, mutedTextStyle]}>
+                      {t("statusRangesSectionTitle")}
+                    </Text>
+                    <Text style={[styles.tabular, mutedTextStyle]}>
+                      {data.moreRanges > 0
+                        ? t("statusRangesShown", {
+                          shown: formatNumber(data.ranges.length),
+                          total: formatNumber(totalRanges),
+                        })
+                        : t("statusRangesTotal", {
+                          count: totalRanges,
+                          countLabel: formatNumber(totalRanges),
+                        })}
+                    </Text>
+                  </View>
+
+                  <View style={styles.statusList}>
+                    {data.ranges.map((row, index) => (
+                      <View
+                        key={`${row.range}-${index}`}
+                        style={[
+                          styles.statusListItem,
+                          index > 0 && [styles.statusItemDivider, { borderTopColor: colors.border }],
+                        ]}
+                      >
+                        <View style={styles.statusItemHeader}>
+                          <Text selectable style={[styles.emphasis, styles.tabular, monoTextStyle]}>
+                            {row.range}
+                          </Text>
+                          <Text selectable style={[styles.tabular, detailTextStyle]}>
+                            {row.tokens}
+                          </Text>
+                          <Text style={[styles.tabular, mutedTextStyle]}>
+                            {t("activityBlockMsgs", {
+                              count: row.count,
+                              countLabel: formatNumber(row.count),
+                            })}
+                          </Text>
+                        </View>
+                        <Text style={[styles.note, styles.tabular, mutedTextStyle]}>
+                          {formatTool(row.tool)}
+                          {row.avgTokens !== undefined
+                            ? ` · ${t("statusRangesAvgTokens", { avg: formatNumber(row.avgTokens) })}`
+                            : ""}
+                          {row.notFoldable && (
+                            <Text style={[styles.warningText, { color: colors.statusWarning }]}>
+                              {` · ${t(notFoldableKeys[row.notFoldable])}`}
+                            </Text>
+                          )}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+
+                  {data.moreRanges > 0 && (
+                    <Text style={[styles.note, styles.tabular, mutedTextStyle]}>
+                      {t("statusRangesMore", {
+                        count: data.moreRanges,
+                        countLabel: formatNumber(data.moreRanges),
+                      })}
+                    </Text>
+                  )}
+                </View>
+              )}
+
+              {data.summaryNodes && (
+                <View style={[styles.statusSection, styles.statusDivider, { borderTopColor: colors.border }]}>
+                  <View style={styles.statusSectionHeader}>
+                    <Text style={[styles.statusSectionHeading, mutedTextStyle]}>
+                      {t("statusSummaryNodesTitle")}
+                    </Text>
+                    <Text style={[styles.tabular, mutedTextStyle]}>
+                      {t("statusSummaryNodesMeta", {
+                        count: data.summaryNodes.total,
+                        countLabel: formatNumber(data.summaryNodes.total),
+                        tokens: data.summaryNodes.tokens,
+                      })}
+                    </Text>
+                  </View>
+                  <Text style={[styles.note, mutedTextStyle]}>{t("statusSummaryNodesNote")}</Text>
+                  <View style={styles.rangeList}>
+                    {data.summaryNodes.nodes.map((node, index) => (
+                      <Text
+                        key={`${node.id}-${index}`}
+                        selectable
+                        style={[styles.rangeItem, monoTextStyle]}
+                      >
+                        {node.tier ? `${node.id} (${node.tier}) ${node.tokens}` : `${node.id} ${node.tokens}`}
+                      </Text>
+                    ))}
+                  </View>
+                  {data.summaryNodes.moreNodes > 0 && (
+                    <Text style={[styles.note, styles.tabular, mutedTextStyle]}>
+                      {t("statusSummaryNodesMore", {
+                        count: data.summaryNodes.moreNodes,
+                        countLabel: formatNumber(data.summaryNodes.moreNodes),
+                      })}
+                    </Text>
+                  )}
+                  {data.summaryNodes.actionable && (
+                    <Text style={[styles.note, detailTextStyle]}>
+                      {t(data.summaryNodes.actionable === "condense"
+                        ? "statusSummaryNodesCondenseReady"
+                        : "statusSummaryNodesDistillReady")}
+                    </Text>
+                  )}
+                </View>
+              )}
+
+              {data.unrefed && (
+                <View style={[styles.statusSection, styles.statusDivider, { borderTopColor: colors.border }]}>
+                  <View style={[styles.statusCallout, { borderLeftColor: colors.border }]}>
+                    <View style={styles.statusSectionHeader}>
+                      <Text style={[styles.statusSectionHeading, detailTextStyle]}>
+                        {t("statusUnrefedTitle")}
+                      </Text>
+                      <Text style={[styles.tabular, mutedTextStyle]}>
+                        {t("statusUnrefedMeta", {
+                          count: data.unrefed.count,
+                          countLabel: formatNumber(data.unrefed.count),
+                          tokens: data.unrefed.tokens,
+                        })}
+                      </Text>
+                    </View>
+                    <Text style={[styles.note, mutedTextStyle]}>{t("statusUnrefedNote")}</Text>
+
+                    {compress && (
+                      <View style={styles.statusListItem}>
+                        <Text style={[styles.note, styles.tabular, detailTextStyle]}>
+                          {t("statusUnrefedCompressTitle", {
+                            count: compress.exchanges,
+                            countLabel: formatNumber(compress.exchanges),
+                            tokens: compress.tokens,
+                          })}
+                        </Text>
+                        <Text style={[styles.note, styles.tabular, mutedTextStyle]}>
+                          {compressDetail}
+                        </Text>
+                      </View>
+                    )}
+
+                    {data.unrefed.other && (
+                      <View style={styles.statusListItem}>
+                        <Text style={[styles.note, styles.tabular, detailTextStyle]}>
+                          {t("statusUnrefedOtherTitle", {
+                            count: data.unrefed.other.count,
+                            countLabel: formatNumber(data.unrefed.other.count),
+                            tokens: data.unrefed.other.tokens,
+                          })}
+                        </Text>
+                        <Text style={[styles.note, mutedTextStyle]}>
+                          {t("statusUnrefedOtherDetail")}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                </View>
+              )}
+            </>
+          );
+        }}
+      />
+    );
+  }
+
   const summary = t("statusSummary", {
     count: data.total,
+    total: formatNumber(data.total),
+    tokens: data.tokens,
+  });
+  const compactSummary = t("statusSummaryCompact", {
     total: formatNumber(data.total),
     tokens: data.tokens,
   });
@@ -621,11 +901,13 @@ export function StatusNoticeItem({ item, theme, layout }: PluginTimelineItemProp
 
   return (
     <NoticeShell
+      key={`messages:${data.raw}`}
       theme={theme}
       layout={layout}
       icon="List"
-      summary={summary}
-      hint={filterHint}
+      singleLine
+      summary={layout?.compact ? compactSummary : summary}
+      hint={layout?.compact ? "" : filterHint}
       headerLabel={headerLabel}
       raw={data.raw}
       renderDetails={() => {
@@ -964,6 +1246,50 @@ const styles = StyleSheet.create({
     minWidth: 52,
     flexShrink: 0,
     textAlign: "right",
+  },
+  statusSection: {
+    gap: 5,
+    minWidth: 0,
+  },
+  statusDivider: {
+    borderTopWidth: 1,
+    paddingTop: 6,
+  },
+  statusSectionHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+    columnGap: 8,
+    rowGap: 2,
+  },
+  statusSectionHeading: {
+    fontWeight: "500",
+  },
+  statusList: {
+    gap: 5,
+    minWidth: 0,
+  },
+  statusListItem: {
+    gap: 2,
+    minWidth: 0,
+  },
+  statusItemDivider: {
+    borderTopWidth: 1,
+    paddingTop: 5,
+  },
+  statusItemHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: 6,
+    rowGap: 2,
+  },
+  statusCallout: {
+    borderLeftWidth: 2,
+    paddingLeft: 8,
+    gap: 4,
+    minWidth: 0,
   },
   rawSection: {
     gap: 6,

@@ -35,6 +35,8 @@ Allow **Billion Context** in your Paseo client. Only install trusted plugins as 
 
 Open a new session for an enabled provider. Ask the model to call `acp_status` and report the window and compressed block count. Type `/bili` or choose **Context compression** in the command center. Zero blocks are normal in a short conversation. A status query inspects the session. Compression follows bili's own policy. An empty cache sample displays as a dash.
 
+The standalone `acp_status` view of uncompressed ranges folds into one line. Expand it to see the ranges, the number of protected messages without IDs and the original text.
+
 ### Provider routing
 
 - **Antigravity** uses `CLOUD_CODE_URL` with the original `agy acp` command and version check.
@@ -60,12 +62,14 @@ Save changes in the plugin's **Settings** tab. For an existing session, wait unt
 | Enable compression | On by default. Turning it off skips injection and stops the managed process. |
 | Workspaces | Blank includes all. Otherwise match exact workspace IDs or absolute working directories separated by commas or newlines. |
 | Session compression | The panel can inherit policy, enable or disable for the next open. This persists in Paseo agent metadata, overrides the workspace list and respects both global and provider switches. |
-| Continue if unavailable | On by default. Logs a warning on failure. Explicit Codex native routes go directly to the selected upstream, other providers keep the original launch settings. Turn off to reject affected opens on failure. |
+| Continue if unavailable | On by default. Logs a warning on failure. Explicit Codex native routes go directly to the selected upstream, other providers keep the original launch settings. |
 | Managed proxy | Runs `bili start` on IPv4 loopback. Port 0 selects a free port. A fixed port from 1024 to 65535 keeps the address stable across plugin reloads. Restarts within one plugin lifetime reuse the selected port. |
 | External proxy | Use a trusted loopback HTTP origin such as `http://127.0.0.1:8787`. The external service controls its own process, upstream and budgets. |
 | Upstream proxy | Automatic, direct or a manual HTTP(S) origin without embedded credentials. |
 | Cloud Code origin | Defaults to `https://daily-cloudcode-pa.googleapis.com`. Use only trusted HTTPS origins without a path, query or credentials. The destination receives Antigravity requests and authentication. |
 | Model limits | In managed mode, each optional field accepts a JSON object mapping exact model IDs to positive integer token counts. Blank keeps bili defaults. |
+
+Only interactive Codex and Antigravity sessions in managed mode can reuse a proxy after a health check times out at startup. The same instance must still be running and have passed a check within the last 60 seconds. If the proxy is unavailable, **Continue if unavailable** lets the session start without compression by default. Turning it off prevents a direct connection to the upstream but may block the session from starting.
 
 Automatic mode prefers `BILI_UPSTREAM_PROXY`, then HTTP(S) proxy addresses in upper- or lowercase `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`, then macOS HTTPS or HTTP system settings. Normal discovery respects `NO_PROXY` and falls back to direct access. PAC scripts and SOCKS addresses are unsupported. Restart the managed proxy after system proxy changes.
 

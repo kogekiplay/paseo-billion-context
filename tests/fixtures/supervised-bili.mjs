@@ -34,13 +34,13 @@ const server = createServer((req, res) => {
   switch (req.url) {
     case "/__bili/health":
       log("health");
-      if (current === "timeout") return;
+      if (current === "timeout") return log("timeout");
       if (current === "starting") {
         res.statusCode = 503;
         return res.end(JSON.stringify({ ok: false, starting: true }));
       }
       const body = JSON.stringify({
-        ok: true, version: "test", instanceId,
+        ok: true, version: "test", instanceId: current === "other-instance" ? "other" : instanceId,
         pid: current === "mismatch" ? 2147483647 : process.pid,
       });
       if (current === "slow") return setTimeout(() => res.end(body), 4200);

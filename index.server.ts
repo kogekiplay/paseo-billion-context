@@ -23,7 +23,6 @@ export default function contribute(server: PluginServerContext) {
   const cancelOpens = (agentId?: string) => {
     for (const open of pending) {
       if (agentId === undefined || agentId === open.agentId) {
-        pending.delete(open);
         open.cancel();
       }
     }
@@ -44,19 +43,37 @@ export default function contribute(server: PluginServerContext) {
     if (!updated) return apply(state);
   });
 
-  const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+  const removeHook = server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
     const adapter = providers.get(request.provider);
-    if (closed || !adapter || request.purpose !== "interactive") return;
+    if (!adapter || request.purpose !== "interactive") return;
 
     // Keep all work below Paseo's hook timeout, including slow host RPCs.
     // Late results cannot change the request or its routing record.
     const expires = performance.now() + HOOK_TIMEOUT_MS;
     const { promise: deadline, reject } = Promise.withResolvers<never>();
-    const timer = setTimeout(() => reject(new Error("Proxy check timed out")), HOOK_TIMEOUT_MS);
-    const open = { agentId: request.agentId, cancel: () => reject(new Error("Open cancelled")) };
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error("Proxy check timed out"));
+    }, HOOK_TIMEOUT_MS);
+    const expired = () => timedOut || performance.now() >= expires;
+    const required = () => !settings.failOpen && enabledFor(request, settings);
+    // Cancellation can coincide with replacing the settings. Keep the policy
+    // in effect for the pending open even if its provider is now disabled.
+    let failClosed = required();
+    const open = {
+      agentId: request.agentId,
+      cancel: () => {
+        failClosed ||= required();
+        pending.delete(open);
+        reject(new Error("Open cancelled"));
+      },
+    };
     pending.add(open);
+    if (closed || signal?.aborted) open.cancel();
+    else signal?.addEventListener("abort", open.cancel, { once: true });
     const checkCurrent = () => {
-      if (!pending.has(open) || performance.now() >= expires) throw new Error("Proxy check expired");
+      if (!pending.has(open) || expired()) throw new Error("Proxy check expired");
     };
     try {
       await Promise.race([ready, deadline]);
@@ -66,31 +83,32 @@ export default function contribute(server: PluginServerContext) {
         routes.set(request.agentId, "skipped");
         return;
       }
+      failClosed = !selected.failOpen;
       // The ACP launcher merges the provider env below the hook's env.
       // Never forward the full provider environment.
-      const [baseUrl, providerEnv] = await Promise.race([Promise.all([
-        manager.ensure(),
+      const [route, providerEnv] = await Promise.race([Promise.all([
+        manager.routeForOpen(request.provider === "codex" || request.provider === "antigravity"),
         paseo.config.get().then(({ config }) => config.providers[request.provider]?.env),
       ]), deadline]);
       checkCurrent();
+      const { baseUrl } = route;
       const result = inject(request, adapter, baseUrl, selected, providerEnv);
       if (adapter.cli) {
         if (request.wrap) throw new Error("Another plugin already wraps this launcher");
         const env = { ...process.env, ...(providerEnv as NodeJS.ProcessEnv), ...request.env };
-        result.wrap = await Promise.race([cliLaunch(request.provider, baseUrl, env, selected.codexUpstream), deadline]);
+        const wrap = await Promise.race([cliLaunch(request.provider, baseUrl, env, selected.codexUpstream), deadline]);
         checkCurrent();
+        result.wrap = wrap;
       }
-      const proxy = manager.snapshot();
-      if (!proxy.running || proxy.baseUrl !== baseUrl) {
-        throw new Error("Proxy configuration changed");
-      }
+      if (!route.isCurrent()) throw new Error("Proxy configuration changed");
+      checkCurrent();
       routes.set(request.agentId, "injected");
       return result;
     } catch {
-      if (closed || !enabledFor(request, settings)) return;
-      if (pending.has(open)) routes.set(request.agentId, "failed");
-      if (!settings.failOpen) throw new Error("Billion Context is unavailable. Check the proxy settings.");
-      if (!pending.has(open)) return;
+      const active = pending.has(open) && !closed && enabledFor(request, settings);
+      if (active) routes.set(request.agentId, "failed");
+      if (failClosed || required()) throw new Error("Billion Context is unavailable. Check the proxy settings.");
+      if (!active || expired()) return;
       if (request.provider === "codex" && settings.codexUpstream !== "configured" && !request.wrap) {
         // Explicit native routing must not silently fall back to a configured
         // gateway when the local proxy is stopped.
@@ -106,6 +124,7 @@ export default function contribute(server: PluginServerContext) {
       console.warn("Billion Context unavailable. Opening the session with its original configuration.");
     } finally {
       pending.delete(open);
+      signal?.removeEventListener("abort", open.cancel);
       clearTimeout(timer);
     }
   });
