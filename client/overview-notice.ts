@@ -50,6 +50,9 @@ const shortTokens = z.string().regex(/^(?:[1-9]\d{0,2}|~[1-9](?:\.[1-9]|\d{1,11}
 const ref = String.raw`m((?!00000)(?:\d{5}|[1-9]\d{5,6}))`;
 const refPair = new RegExp(`^${ref}–${ref}$`);
 const deadSpan = new RegExp(`^${ref}(?:–${ref})?$`);
+// Bili only prints the last ten events. An abbreviated ledger could hide a
+// confirmed conflict, and its full reap count cannot be reconstructed.
+const maxConflictEvents = 10;
 
 export const overviewNoticeSchema = z.object({
   raw: z.string(),
@@ -102,6 +105,10 @@ export const overviewNoticeSchema = z.object({
     ? percent === undefined
     : precise <= total && percent === Math.round((precise / total) * 100)).optional(),
   storage: z.string().optional(),
+  archive: z.strictObject({ total: positive }).optional(),
+  conflicts: z.strictObject({
+    total: positive.max(maxConflictEvents), active: count, historical: count, reaped: positive,
+  }).refine(({ total, active, historical, reaped }) => active + historical === total && reaped >= total).optional(),
   pckOff: z.boolean(),
   unrecognizedPaths: z.object({
     requests: z.int().positive(),
@@ -342,6 +349,55 @@ const storageModes = new Map([
   ["STORAGE — storage: legacy (json only)", "legacy"],
   ["STORAGE — storage: shadow (dual-write dry-run → index.db)", "shadow"],
 ]);
+
+const archiveSection = /^PRE-COMPACTION ARCHIVE — ([1-9]\d{0,15}) block\(s\): content left the session history \(client native compaction or an unannounced history rewrite\) and decompress is unavailable\.\n  \1: covered substrate destroyed by unannounced client history rewrite \(#2695\)\n  per-block ids \+ reasons: acp_status\(\{ archiveDetail: true \}\)$/;
+const conflictHeader = /^COMPRESSION CONFLICTS — ([1-9]\d?) event\(s\) in this session \((0|[1-9]\d?) active · (0|[1-9]\d?) historical; active = within 7 days\)\. Diagnostic evidence that something outside bili touched this conversation — how strong that evidence is is tiered below:$/;
+const orphanReap = /^  \[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\dZ)\] orphan-reap — reaped ([1-9]\d{0,8}) zombie fold block\(s\) \[([b\d, ]+)\]: covered substrate majority-absent for 3 consecutive passes \(#2695\)$/;
+const conflictTime = z.iso.datetime({ precision: 0 });
+const activeAdvice = "Every event above is an UNCONFIRMED signal: history changes were observed (rewrites without a recognized compaction marker, summarized blocks leaving the client history) and/or name-only [suspected] plugin matches, but nothing here identifies WHO rewrote the conversation — the cause is not confirmed. Do not drop a read-only tool or viewer on the strength of these records; verify the named plugins and the client's auto-compaction settings before acting.";
+const historicalAdvice = "All events above are UNCONFIRMED signals older than 7 days (historical stock): history changes were observed but their cause was never identified, and no second compressor is confirmed. If the affected sessions are gone, clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+const conflictFix = `Fix (codex): BILI_CODEX_COMPACT=intercept by default: bili intercepts codex compaction in every form — explicit (/compact, /responses/compact, compaction_trigger) and the inline auto-compact that transits as an ordinary turn detected by its SUMMARIZATION_PROMPT template (#3008) — if you set pass, remove the override; a compaction bili merely observed (pass/gate) is rebased post-hoc (#2372)
+docs/configuration.md → "Detecting other compression plugins (#1206)"`;
+
+function parseConflicts(section: string, blocks: OverviewNotice["blocks"]): OverviewNotice["conflicts"] {
+  // Header, events, advice and one extra line to detect overflow.
+  const [heading, ...lines] = section.split("\n", maxConflictEvents + 3);
+  const header = conflictHeader.exec(heading);
+  if (!header) return;
+  const total = Number(header[1]);
+  const active = Number(header[2]);
+  const historical = Number(header[3]);
+  if (total > maxConflictEvents || lines.length !== total + 1 || lines.pop() !== (active ? activeAdvice : historicalAdvice)) return;
+
+  const seen = new Set(blocks.rows.map(row => row.id));
+  let reaped = 0;
+  let previous = -Infinity;
+  let firstActive = Infinity;
+  for (const [index, line] of lines.entries()) {
+    const event = orphanReap.exec(line);
+    if (!event) return;
+    const at = conflictTime.safeParse(`${event[1]}T${event[2]}`).data;
+    if (!at) return;
+    const time = Date.parse(at);
+    if (time < previous) return;
+    previous = time;
+    // A saved overview has no report timestamp. Only the span of the active
+    // suffix can be checked against the window, independent of today's date.
+    if (index === historical) firstActive = time;
+    if (time - firstActive > 7 * 86_400_000) return;
+
+    const size = Number(event[3]);
+    const ids = event[4].split(", ", size + 1);
+    if (ids.length !== size) return;
+    for (const id of ids) {
+      if (!/^b[1-9]\d{0,8}$/.test(id) || seen.has(id)) return;
+      seen.add(id);
+    }
+    reaped += size;
+  }
+  return { total, active, historical, reaped };
+}
+
 const pckNotice = `PCK SELF-STAMPING OFF BY DEFAULT (instance-level, #5079): bili no longer adds OpenAI's prompt_cache_key to requests on its own. If your upstream routes prefix cache by this key (relays such as workbuddy panel/hub, account pools), turn it back on: set "promptCache": {"routing": "auto"} in billion-context.json or use the web UI switch (or ACP_PROMPT_CACHE_ROUTING=auto) — otherwise traffic may route randomly and miss the prefix cache. Direct official-API users can ignore this.`;
 
 const pathsHeader = /^UNRECOGNIZED PATHS \(instance-level\): ([1-9]\d{0,15}) request\(s\) to ([1-9]\d{0,15}) path\(s\) matched no known protocol \(\/chat\/completions, \/llm_raw_chat, \/v1\/messages, \/responses, …\) since instance start — they were relayed byte-for-byte and CANNOT be compressed \(/;
@@ -453,6 +509,15 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (storage) {
     notice.storage = storage;
     parts.shift();
+    const archive = archiveSection.exec(parts[0]);
+    if (archive) {
+      notice.archive = { total: Number(archive[1]) };
+      parts.shift();
+    }
+    if (parts[0]?.startsWith("COMPRESSION CONFLICTS")) {
+      notice.conflicts = parseConflicts(parts.shift()!, blocks);
+      if (!notice.conflicts || parts.shift() !== conflictFix) return;
+    }
   }
   if (parts[0] === pckNotice) {
     notice.pckOff = true;

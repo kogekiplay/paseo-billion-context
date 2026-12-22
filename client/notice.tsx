@@ -576,11 +576,15 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
     />
   );
   if (!data.leadingMarkdown && !data.trailingMarkdown) return card;
+  const renderMarkdown = (markdown: string) =>
+    layout?.platform === "web"
+      ? <View style={webMarkdownWrapStyle}><Markdown>{markdown}</Markdown></View>
+      : <Markdown>{markdown}</Markdown>;
   return (
     <>
-      {data.leadingMarkdown && <Markdown>{data.leadingMarkdown}</Markdown>}
+      {data.leadingMarkdown && renderMarkdown(data.leadingMarkdown)}
       {card}
-      {data.trailingMarkdown && <Markdown>{data.trailingMarkdown}</Markdown>}
+      {data.trailingMarkdown && renderMarkdown(data.trailingMarkdown)}
     </>
   );
 }
@@ -1311,5 +1315,11 @@ const styles = StyleSheet.create({
     padding: 8,
   },
 });
+
+const webMarkdownWrapStyle = {
+  minWidth: 0,
+  maxWidth: "100%",
+  overflowWrap: "anywhere",
+} as const;
 
 export { styles as noticeStyles };

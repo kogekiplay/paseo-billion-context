@@ -178,12 +178,41 @@ export function parseTrailingCompression(text: string): CompressionNotice | unde
 
 // A single line break is only safe after an initial receipt. Inside a reply
 // require the usual blank line. Keep all line endings in the original slices.
-const beforeMarkdown = /^📦 \[ACP\] Compressed .+(?=\r?\n\r?\n)/m;
-const beforeSingleBreak = /^(?:\r?\n)*📦 \[ACP\] Compressed .+(?=\r?\n(?:\*\*|\[System Error\]))/;
+const beforeMarkdown = /^📦 \[ACP\] Compressed .+(?=\r?\n)/m;
 const capacityError = /^(\r?\n)\[System Error\] Selected model is at capacity\. Please try a different model\.\1\1code: serverOverloaded$/;
 const possibleExample = /\b(?:examples?|samples?|quotes?|receipts?)\b(?!\.\w)|示例|样例|例如|比如|引用|回执/i;
 const possibleWarning = /📦|⚠|^[ \t]*(?:warnings?|warn|警告)[:：]/im;
-const diagnostic = /\b(?:diagnostics?|warnings?|warn|errors?|fail(?:ed|ures?)?|invalid_argument|skipped range|excluded|range truncated)\b|诊断|警告|错误|失败/i;
+const diagnostic = /\b(?:diagnostics?|warnings?|warn|errors?|fail(?:ed|ures?)?|invalid_argument|serverOverloaded|skipped range|excluded|last-user anchor|range truncated)\b|诊断|警告|告警|错误|失败/i;
+
+// An ATX heading ends at the line break. In the Markdown that follows, look
+// for notice markers and labels, not individual words in ordinary sentences.
+const noticeDetail = /\[(?:System Error|warn(?:ing)?|errors?)\]|\b(?:invalid_argument|serverOverloaded|compression failed)\b/i;
+const warningLine = /^[ \t]*(?:skipped range|excluded \d+|last-user anchor|range truncated)\b/im;
+const noticeLabel = /^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(?:diagnostics?|warnings?|warn|(?:system )?errors?|failed|failure|examples?|samples?|诊断|告警|警告|错误|失败|示例|样例)[:：]/im;
+
+function hasClosedHeadingSpans(title: string): boolean {
+  let codeTicks = 0;
+  let bold = false;
+  // Inside code, only a backtick run of the opening width is a delimiter.
+  for (const [marker] of title.matchAll(/`+|\*\*/g)) {
+    if (marker === "**") {
+      if (!codeTicks) bold = !bold;
+    } else if (!codeTicks) {
+      codeTicks = marker.length;
+    } else if (marker.length === codeTicks) {
+      codeTicks = 0;
+    }
+  }
+  return !codeTicks && !bold;
+}
+
+function startsWithAtxHeading(text: string): boolean {
+  const title = /^\r?\n#{1,6}[ \t]+(\S.*)/.exec(text)?.[1];
+  if (!title || !prose.test(title) || /^[>"'“‘「『]/.test(title)) return false;
+  if (possibleExample.test(title) || diagnostic.test(title) || !hasClosedHeadingSpans(title)) return false;
+  return !/\r(?!\n)|[\u2028\u2029]/.test(text) && !codeOrQuote.test(text)
+    && !noticeDetail.test(text) && !warningLine.test(text) && !noticeLabel.test(text);
+}
 
 function startsWithBoldParagraph(text: string): boolean {
   // Accept a final line with or without its newline, or a paragraph break.
@@ -193,24 +222,41 @@ function startsWithBoldParagraph(text: string): boolean {
     && !possibleExample.test(text) && !diagnostic.test(title);
 }
 
+function startsWithProseParagraph(text: string): boolean {
+  const firstLine = /^\r?\n(.+)/.exec(text)?.[1];
+  if (!firstLine) return false;
+  // Plain prose needs a complete first line. A code-led sentence may wrap.
+  const codeFirst = firstLine.startsWith("`");
+  if (!codeFirst && (!/^[\p{L}\p{N}]/u.test(firstLine) || !/[。！？.!?]$/.test(firstLine.trimEnd()))) return false;
+  if (codeOrQuote.test(text) || possibleExample.test(text) || diagnostic.test(text)) return false;
+  // Only accept unambiguous single-backtick spans on unindented lines.
+  if (/^[ \t]|``|\\`|\r(?!\n)|[\u2028\u2029]/m.test(text)) return false;
+  if (!text.includes("`")) return true;
+  const outside = text.replace(/`[ \t]*[^\s`][^`\r\n]*`/g, " ");
+  // All spans must close. Code-led paragraphs also need prose outside the spans.
+  return !outside.includes("`") && (!codeFirst || /\p{L}{2}/u.test(outside.split(/\r?\n\r?\n/, 1)[0]));
+}
+
 export function parseCompressionBeforeMarkdown(text: string): CompressionNotice | undefined {
-  const paragraph = beforeMarkdown.exec(text);
-  const line = paragraph ?? beforeSingleBreak.exec(text);
+  const line = beforeMarkdown.exec(text);
   if (!line || !timestamp.test(line[0])) return;
   const prefix = text.slice(0, line.index);
   const leadingMarkdown = /^(?:\r?\n)*$/.test(prefix) ? "" : prefix;
-  // Inside a reply, only take a standalone paragraph with a clear lead-in.
-  if (leadingMarkdown && (!/\r?\n\r?\n$/.test(prefix) || !safeLeadIn(prefix)
-    || possibleExample.test(prefix) || possibleWarning.test(prefix))) return;
-
   const end = line.index + line[0].length;
   const trailingMarkdown = text.slice(end);
-  if (!prose.test(trailingMarkdown) || otherNotice.test(trailingMarkdown) || possibleWarning.test(trailingMarkdown)) return;
+  const blankLine = /^\r?\n\r?\n/.test(trailingMarkdown);
+  // Inside a reply, only take a standalone paragraph with a clear lead-in.
+  if (leadingMarkdown && (!blankLine || !/\r?\n\r?\n$/.test(prefix) || !safeLeadIn(prefix)
+    || possibleExample.test(prefix) || possibleWarning.test(prefix))) return;
+
   const receipt = parseCompression(text.slice(leadingMarkdown.length, end));
   if (!receipt?.foldedAt || receipt.hasOtherWarnings) return;
-  if (!paragraph && !capacityError.test(trailingMarkdown)) {
+  if (otherNotice.test(trailingMarkdown) || possibleWarning.test(trailingMarkdown)) return;
+  if (blankLine) {
+    if (!prose.test(trailingMarkdown)) return;
+  } else if (!capacityError.test(trailingMarkdown) && !startsWithAtxHeading(trailingMarkdown)) {
     if (receipt.mediaCounts.length || receipt.skippedRanges || receipt.protectedGroups) return;
-    if (!startsWithBoldParagraph(trailingMarkdown)) return;
+    if (!startsWithBoldParagraph(trailingMarkdown) && !startsWithProseParagraph(trailingMarkdown)) return;
   }
   return { ...receipt, ...(leadingMarkdown && { leadingMarkdown }), trailingMarkdown };
 }

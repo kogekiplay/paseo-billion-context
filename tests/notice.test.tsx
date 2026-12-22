@@ -12,8 +12,10 @@ import type {
 } from "@getpaseo/plugin/client";
 import { PluginTranslationProvider, PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import type { FailureNotice } from "../client/failure-notice.ts";
+import type { CompressionNotice } from "../client/compression.ts";
 import type { OverviewNotice } from "../client/overview-notice.ts";
 import { sampleFailure, staleCause, unknownFailure } from "./fixtures/failure.ts";
+import { historyOverview } from "./fixtures/history-diagnostics.ts";
 import {
   climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
   sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
@@ -2579,11 +2581,11 @@ for (const phase of ["streaming", "complete"] as const) {
     const ending = newline === "\n" ? "LF" : "CRLF";
     const raw = gardenReceipt.replaceAll("\n", newline);
     const body = gardenBody.replaceAll("\n", newline);
-    for (const gap of [1, 2]) {
-      test(`timestamped receipt before standalone bold title (${phase}, ${gap} × ${ending})`, async t => {
+    for (const [gap, title] of [[1, gardenTitle], [2, gardenTitle], [1, "Garden trial complete!"]] as const) {
+      test(`timestamped receipt before ${title} (${phase}, ${gap} × ${ending})`, async t => {
         const { transformer, findRenderer } = mountClient(t);
         const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
-        const trailing = newline.repeat(gap) + gardenTitle + body;
+        const trailing = newline.repeat(gap) + title + body;
         const text = raw + trailing;
         const result = run({ item: { type: "assistant_message", text }, phase });
         assert.ok(result);
@@ -2620,7 +2622,7 @@ for (const phase of ["streaming", "complete"] as const) {
       const { transformer } = mountClient(t);
       const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
       for (const title of [
-        "Garden trial complete!", "**Garden trial complete!", "⚠ Error: trial failed",
+        "**Garden trial complete!", "⚠ Error: trial failed",
         gardenTitle + body + "Warning: incomplete", gardenTitle + body + raw + newline + gardenTitle,
       ]) {
         const text = raw + newline + title + body;
@@ -2874,4 +2876,712 @@ for (const phase of ["streaming", "complete"] as const) {
       assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad);
     }
   });
+}
+
+const historyArchiveSection =
+  "PRE-COMPACTION ARCHIVE — 741 block(s): content left the session history (client native compaction or an unannounced history rewrite) and decompress is unavailable.\n"
+  + "  741: covered substrate destroyed by unannounced client history rewrite (#2695)\n"
+  + "  per-block ids + reasons: acp_status({ archiveDetail: true })";
+const historyConflictsStart = historyOverview.indexOf("COMPRESSION CONFLICTS —");
+const historyConflictsEnd = historyOverview.indexOf("\n\nPCK SELF");
+const historyConflictsBlock = historyOverview.slice(historyConflictsStart, historyConflictsEnd);
+const [historyConflictsSection, historyConflictsFix] = historyConflictsBlock.split("\n\nFix (codex):");
+const historyConflictsFixFull = "Fix (codex):" + historyConflictsFix;
+const historyPathsSection = historyOverview.slice(historyOverview.indexOf("UNRECOGNIZED PATHS"), historyOverview.indexOf("\n[/acp-status]"));
+const historyIdLeak = /\bb(?:101|104|2189|2309)\b|orphan-reap|archiveDetail|BILI_CODEX_COMPACT|SUMMARIZATION_PROMPT|PRE-COMPACTION ARCHIVE|COMPRESSION CONFLICTS|\[acp-status\]/;
+const historyPathLeak = /\/demo\/stars|\/demo\/moons|GET \/__bili\/stats|docs\/configuration\.md/;
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const locale of ["zh-CN", "en"]) {
+    const en = locale === "en";
+    const newline = en ? "\r\n" : "\n";
+    const ending = en ? "CRLF" : "LF";
+    for (const compact of [true, false]) {
+      const width = compact ? "352" : "775";
+      test(`historyOverview surfaces archive and unconfirmed conflicts without ID/path leaks (${phase}, ${locale}, ${ending}, ${width})`, async t => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const raw = historyOverview.replaceAll("\n", newline);
+        const result = run({ item: { type: "assistant_message", text: raw }, phase });
+        assert.ok(result, `expected overview-notice for historyOverview (${ending})`);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.equal(item.type, "plugin");
+        assert.equal(item.kind, "overview-notice");
+        assert.equal(item.version, 1);
+        const data = findRenderer(item.kind, item.version).schema.parse(item.data) as OverviewNotice;
+        assert.equal(data.raw, raw);
+        assert.deepEqual(data.archive, { total: 741 });
+        assert.deepEqual(data.conflicts, { total: 2, active: 2, historical: 0, reaped: 698 });
+        assert.deepEqual(data.unrecognizedPaths, { requests: 5, paths: 2 });
+        assert.equal(data.blocks.total, 68);
+        assert.equal(data.ranges?.total, 4);
+        assert.equal(data.deadRefs?.total, 7);
+        assert.equal(data.uncoveredHistory?.messages, 51);
+        assert.equal(data.uncoveredHistory?.runs, 9);
+        assert.equal(data.billed?.input, 185040);
+        assert.equal(data.storage, "sqlite");
+        assert.equal(data.pckOff, true);
+
+        const archiveTitle = en ? (compact ? "No archive restore" : "Unrestorable archive") : "归档不可解压";
+        const conflictTitle = en ? (compact ? "Conflict cause unclear" : "Conflict cause unconfirmed") : "冲突原因未确认";
+        const assertNoLeaks = (text: string) => {
+          assert.doesNotMatch(text, historyIdLeak);
+          assert.doesNotMatch(text, historyPathLeak);
+        };
+
+        for (const light of [false, true]) {
+          const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, light, findRenderer });
+          const collapsedText = view.text();
+          const [header] = view.buttons();
+          const headerLabel = String(header.props.accessibilityLabel);
+          assert.equal(view.buttons().length, 1);
+          assert.equal(header.props["aria-expanded"], false);
+          assert.equal(header.findAll(n => n.props.numberOfLines === 1).length, 1);
+          assert.ok(collapsedText.includes(archiveTitle), collapsedText);
+          assert.ok(collapsedText.includes(conflictTitle), collapsedText);
+          if (compact) assert.equal(collapsedText, `${archiveTitle} · ${conflictTitle}`);
+          assert.match(headerLabel, en ? /Unrestorable archive \(741 blocks\)/ : /归档不可解压（741 块）/);
+          assert.match(headerLabel, en ? /Conflict cause unconfirmed \(2 events\)/ : /冲突原因未确认（2 次事件）/);
+          assert.match(headerLabel, en ? /Unrecognized paths · Invalid references · Uncovered history/ : /未识别路径 · 失效编号 · 未覆盖历史/);
+          assert.match(headerLabel, en ? /185,040 input tokens · 68 blocks · 4 compressible ranges/ : /输入 185,040 token · 68 个压缩块 · 4 段可压缩/);
+          assertNoLeaks(headerLabel);
+          assertNoLeaks(collapsedText);
+
+          await view.pressButton(0);
+          const details = view.text().slice(collapsedText.length);
+          assert.equal(view.buttons().length, 3);
+          assert.equal(view.buttons()[1].props["aria-expanded"], false);
+          assert.equal(view.buttons()[2].props["aria-expanded"], false);
+          assert.match(details, en ? /741 archived blocks/ : /741 个归档块/);
+          assert.match(details, en ? /cannot restore these archived blocks with decompress/i : /无法用 decompress 恢复这些归档块/);
+          assert.match(details, en ? /68 active blocks/ : /68 个压缩块/);
+          assert.match(details, en ? /2 events/ : /2 次事件/);
+          assert.match(details, en ? /2 in last 7 days · 0 earlier · 698 blocks affected/ : /近 7 天 2 次 · 更早 0 次 · 涉及 698 个块/);
+          assert.match(details, en ? /cause is unconfirmed/i : /原因尚未确认/);
+          assert.match(details, en ? /do not disable read-only tools/i : /不要仅凭此记录停用只读工具/);
+          assert.match(details, en ? /5 requests.*2 (?:unrecognized )?paths/i : /5 个请求.*2 条未识别路径/);
+          assert.match(details, en ? /7 references have expired/ : /7 个编号已失效/);
+          assert.match(details, /m03002, m03011–m03013, m03018, m03025–m03026/);
+          assert.match(details, en ? /51 msgs · 9 runs · ~8\.5K tokens/ : /51 条消息 · 9 段 · ~8\.5K token/);
+          assert.match(details, /m04000–m04193.*m04350–m04365/);
+          assert.match(details, en ? /sqlite.*Cache keys/ : /sqlite.*缓存键/);
+          assertNoLeaks(view.text());
+
+          await view.pressButton(1);
+          assert.equal(view.buttons()[1].props["aria-expanded"], true);
+          assert.match(view.text(), /constellation 30.*30 \/ 68/);
+          assertNoLeaks(view.text());
+
+          await view.pressButton(2);
+          assert.equal(view.buttons()[2].props["aria-expanded"], true);
+          assert.equal(view.tree.root.findAll(n => n.props.selectable && n.props.children === raw).length, 1);
+          await view.pressButton(2);
+          assert.equal(view.buttons()[2].props["aria-expanded"], false);
+          assertNoLeaks(view.text());
+
+          await view.pressButton(0);
+          assert.equal(view.buttons().length, 1);
+          assert.equal(view.buttons()[0].props["aria-expanded"], false);
+          assert.equal(view.text(), collapsedText);
+        }
+      });
+    }
+  }
+
+  test(`malformed or truncated archive and conflict warnings pass through (${phase})`, t => {
+    const { transformer, findRenderer } = mountClient(t);
+    const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+    const overviewSchema = findRenderer("overview-notice", 1).schema;
+    for (const bad of [
+      historyOverview.replace(historyArchiveSection, historyArchiveSection.slice(0, -1)),
+      historyOverview.replace("741: covered", "740: covered"),
+      historyOverview.replaceAll("741", "0"),
+      historyOverview.replaceAll("741", "0741"),
+      historyOverview.replace("unannounced client history rewrite", "native compaction"),
+      historyOverview.replace("  per-block ids", "  b101 — unknown\n  per-block ids"),
+      historyOverview.replace(historyArchiveSection, `${historyArchiveSection}\n\n${historyArchiveSection}`),
+      historyOverview.replace("STORAGE —", `${historyArchiveSection}\n\nSTORAGE —`),
+      historyOverview.replace(historyPathsSection, `${historyPathsSection}\n\n${historyArchiveSection}`),
+      historyOverview.replace(historyConflictsFixFull, ""),
+      historyOverview.replace(historyConflictsFixFull, historyConflictsFixFull.split("\n")[0]),
+      historyOverview.replace("orphan-reap", "third-party-plugin"),
+      historyOverview.replace("UNCONFIRMED", "CONFIRMED"),
+      historyOverview.replace("2 event(s)", "3 event(s)"),
+      historyOverview.replace("2 active · 0 historical", "1 active · 0 historical"),
+      historyOverview.replace("2 active · 0 historical", "0 active · 2 historical"),
+      historyOverview.replace("697 zombie", "696 zombie"),
+      historyOverview.replace("b101, b104", "b101, b101"),
+      historyOverview.replace("b2309", "b0"),
+      historyOverview.replace("b2309", "b01"),
+      historyOverview.replace("2032-02-29", "2031-02-29"),
+      historyOverview.replace("21:32:10Z", "24:32:10Z"),
+      historyOverview.replace(
+        historyConflictsSection,
+        historyConflictsSection.replace("Every event above", "  … 1 earlier event(s); full list: the conflicts field of GET /__bili/stats\nEvery event above"),
+      ),
+      historyOverview.replace(historyConflictsSection, `${historyConflictsSection}\nWARNING`),
+      historyOverview.replace(historyConflictsBlock, `${historyConflictsBlock}\n\n${historyConflictsBlock}`),
+      historyOverview.replace(historyConflictsBlock, historyConflictsBlock.slice(0, -1)),
+      historyOverview.replace(historyPathsSection, `${historyPathsSection}\n\n${historyConflictsBlock}`),
+      historyOverview + "\n\nFollow-up",
+    ]) {
+      assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad.slice(0, 120));
+    }
+    const result = run({ item: { type: "assistant_message", text: historyOverview }, phase });
+    const item = result?.items[0];
+    assert.ok(item?.type === "plugin" && item.kind === "overview-notice");
+    const baseData = overviewSchema.parse(item.data) as OverviewNotice;
+    for (const invalid of [
+      { ...baseData, archive: { total: 0 } },
+      { ...baseData, archive: { total: 741, extra: true } },
+      { ...baseData, conflicts: { total: 11, active: 11, historical: 0, reaped: 11 } },
+      { ...baseData, conflicts: { total: 2, active: 1, historical: 0, reaped: 698 } },
+      { ...baseData, conflicts: { total: 2, active: 2, historical: 0, reaped: 1 } },
+      { ...baseData, conflicts: { total: 2, active: 2, historical: 0, reaped: 698, extra: 1 } },
+    ]) {
+      assert.equal(overviewSchema.safeParse(invalid).success, false);
+    }
+  });
+}
+
+const codeReceiptRanges = ["m96201–m96234", "m96240–m96268"];
+const codeReceiptStamp = "2035-07-19 11:24:09";
+const codeReceiptRaw = `\n📦 [ACP] Compressed ${codeReceiptRanges.join(", ")} → 2 block(s), ~34820 tokens saved.] folded at ${codeReceiptStamp}`;
+const codeReceiptSamples = [
+  ["prose", "`garden/check.cjs` is ready, and `garden/task` (test `demo/{a,b}`) is running (`job-14`). Waiting before the `size / 1.5×` `test` run."],
+  [
+    "long-path",
+    "`garden/very/long/continuous/path/segment_alpha/segment_beta/segment_gamma/segment_delta/segment_epsilon/check.cjs` is ready, "
+      + "and `garden/task/unbroken_identifier_abcdefghijklmnopqrstuvwxyz0123456789` (test `demo/{alpha,beta}`) is running (`job-14`). "
+      + "Waiting before the `size / 1.5×` `test` run.",
+  ],
+  ["zh-prose", "`garden/check.cjs` 已就绪，`garden/task`（测试 `demo/{a,b}`）正在运行（`job-14`），等待 `size / 1.5×` 的 `test` 执行。"],
+] as const;
+
+const progressZh = "温室里的第 3 批种子已经完成分组，A/B 两区的记录都已整理完毕。接下来我会核对剩余的 12 份样本，按照每组的发芽时间更新观察表，再把每天的温度和湿度变化整理成图表，方便大家查阅。";
+const progressEn = "We sorted 12 trays in zones A/B. The `mint` plot is ready for **round 3**.";
+const progressSamples = [
+  ["progress-zh", progressZh, 3],
+  ["progress-en", progressEn, 3],
+  ["progress-digit", "12 trays are ready for the next round!", 0],
+  ["progress-single", "两组数据都已保存，下一步核对结果。", 1],
+] as const;
+
+for (const [sampleName, body, leading] of [...codeReceiptSamples, ...progressSamples]) {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const newline of ["\n", "\r\n"]) {
+      const ending = newline === "\n" ? "LF" : "CRLF";
+      const trailing = newline + body;
+      const raw = leading === undefined ? codeReceiptRaw : newline.repeat(leading) + codeReceiptRaw.trimStart();
+      const text = raw + trailing;
+      for (const locale of ["zh-CN", "en"]) {
+        const en = locale === "en";
+        for (const compact of [true, false]) {
+          const width = compact ? "352" : "775";
+          test(`clean receipt keeps prose outside (${sampleName}, ${phase}, ${ending}, ${locale}, ${width})`, async t => {
+            const { transformer, findRenderer } = mountClient(t);
+            const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+            const result = run({ item: { type: "assistant_message", text }, phase });
+            assert.ok(result, `expected compression-notice for ${sampleName} (${ending})`);
+            assert.equal(result.items.length, 1);
+            const [item] = result.items;
+            assert.equal(item.type, "plugin");
+            assert.equal(item.kind, "compression-notice");
+            assert.equal(item.version, 1);
+            const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+            assert.equal(data.leadingMarkdown, undefined);
+            assert.equal(data.raw, raw);
+            assert.equal(data.trailingMarkdown, trailing);
+            assert.equal(data.raw + data.trailingMarkdown, text);
+            assert.deepEqual(data.ranges, codeReceiptRanges);
+            assert.equal(data.blocks, 2);
+            assert.equal(data.tokens, 34820);
+            assert.equal(data.foldedAt, codeReceiptStamp);
+            assert.deepEqual(data.mediaCounts, []);
+            assert.equal(data.skippedRanges, undefined);
+            assert.equal(data.protectedGroups, undefined);
+            assert.equal(data.hasOtherWarnings, false);
+
+            const summary = en ? "Compressed 2 blocks · ~34,820 tokens saved" : "已压缩 2 块 · 约省 34,820 个 token";
+            for (const light of [false, true]) {
+              const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, light, findRenderer });
+              for (const [expanded, original, press] of [
+                [false, false, null], [true, false, 0], [true, true, 1], [true, false, 1], [false, false, 0],
+              ] as const) {
+                if (press !== null) await view.pressButton(press);
+                const [header, toggle] = view.buttons();
+                assert.equal(view.buttons().length, expanded ? 2 : 1);
+                assert.equal(header.props["aria-expanded"], expanded);
+                assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+                const markdown = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+                assert.deepEqual(markdown.map(n => n.props.children), [trailing]);
+                assert.equal(header.parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+                const rendered = view.text();
+                assert.ok(rendered.startsWith(summary));
+                assert.ok(rendered.endsWith(trailing));
+                assert.equal(rendered.split(body).length, 2);
+                for (const part of [...codeReceiptRanges, codeReceiptStamp]) {
+                  assert.equal(rendered.split(part).length - 1, Number(expanded) + Number(original));
+                }
+                assert.equal(rendered.split(raw.trim()).length - 1, Number(original));
+                if (original) {
+                  assert.equal(
+                    view.tree.root.findAll(
+                      n => String(n.type) === "Text" && n.props.selectable === true && n.props.children === raw.trim(),
+                    ).length,
+                    1,
+                  );
+                }
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+}
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const newline of ["\n", "\r\n"]) {
+    const ending = newline === "\n" ? "LF" : "CRLF";
+    test(`malformed or truncated inline-code prose and receipts pass through (${phase}, ${ending})`, t => {
+      const { transformer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const body = codeReceiptSamples[0][1];
+      for (const bad of [
+        codeReceiptRaw + newline + " " + body,
+        codeReceiptRaw + newline + "\t" + body,
+        codeReceiptRaw + newline + "> " + body,
+        codeReceiptRaw + newline + "`garden/check.cjs is ready.",
+        codeReceiptRaw + newline + "`garden/check.cjs` and `job-14 is running.",
+        codeReceiptRaw + newline + "`` is ready.",
+        codeReceiptRaw + newline + "`   ` is ready.",
+        codeReceiptRaw + newline + "`garden/check.cjs`` is ready.",
+        codeReceiptRaw + newline + "`garden/check.cjs\\` is ready.",
+        codeReceiptRaw + newline + "`garden/check.cjs`",
+        codeReceiptRaw + newline + "`garden/check.cjs` / `job-14`.",
+        codeReceiptRaw + newline + "`garden/check.cjs`\n\nNext paragraph.",
+        codeReceiptRaw + newline + "```js\ncheck()\n```",
+        codeReceiptRaw + newline + "`garden/\ncheck.cjs` is ready.",
+        codeReceiptRaw + newline + "`garden/check.cjs` example output.",
+        codeReceiptRaw + newline + "`garden/check.cjs` 回执示例。",
+        codeReceiptRaw + newline + "`garden/check.cjs` failed.",
+        codeReceiptRaw + newline + "`garden/check.cjs` warning: stopped.",
+        codeReceiptRaw + newline + body + "\n⚠ pending",
+        codeReceiptRaw + newline + body + "\n[acp-status]",
+        codeReceiptRaw + "\r" + body,
+        codeReceiptRaw + newline + body + "\u2028next",
+        codeReceiptRaw.slice(0, -3) + newline + body,
+        codeReceiptRaw.replace("2035-07-19", "2035-02-29") + newline + body,
+        codeReceiptRaw.replace("11:24:09", "24:00:00") + newline + body,
+        codeReceiptRaw.replace("] folded at " + codeReceiptStamp, "") + newline + body,
+        codeReceiptRaw.replace("] folded at", "; " + MEDIA_WARNING(1) + "] folded at") + newline + body,
+        codeReceiptRaw.replace("] folded at", "; Custom synthetic warning.] folded at") + newline + body,
+        "Inline " + codeReceiptRaw.trim() + newline + body,
+        codeReceiptRaw + "\n" + codeReceiptRaw + newline + body,
+      ]) {
+        assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad);
+      }
+    });
+  }
+}
+
+test("adjacent Markdown wrap container is web-only and preserves exact text", async t => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const trailingBody = codeReceiptSamples[1][1];
+  const trailingText = codeReceiptRaw + "\n" + trailingBody;
+  const leadingBody = "`garden/task/unbroken_identifier_abcdefghijklmnopqrstuvwxyz0123456789` ready.\n";
+  const leadingText = leadingBody + codeReceiptRaw.slice(1);
+
+  for (const [label, text, expectedMarkdown] of [
+    ["trailing", trailingText, "\n" + trailingBody],
+    ["leading", leadingText, leadingBody],
+  ] as const) {
+    const result = run({ item: { type: "assistant_message", text }, phase: "complete" });
+    assert.ok(result, `expected compression-notice for ${label}`);
+    const [item] = result.items;
+    assert.ok(item?.type === "plugin" && item.kind === "compression-notice");
+    const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+
+    for (const platform of ["web", "ios", "android"] as const) {
+      const view = await renderPluginItem(t, item.kind, item.version, data, "en", {
+        compact: true,
+        platform,
+        findRenderer,
+      });
+      const markdownNodes = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+      assert.equal(markdownNodes.length, 1);
+      const [markdown] = markdownNodes;
+      assert.equal(markdown.props.children, expectedMarkdown);
+      assert.equal(view.buttons()[0].parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+      const wrapViews = view.tree.root.findAll(
+        n => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere",
+      );
+      if (platform === "web") {
+        assert.equal(wrapViews.length, 1);
+        assert.equal(markdown.parent, wrapViews[0]);
+        assert.deepEqual(wrapViews[0].props.style, {
+          minWidth: 0,
+          maxWidth: "100%",
+          overflowWrap: "anywhere",
+        });
+      } else {
+        assert.equal(wrapViews.length, 0);
+        assert.notEqual(String(markdown.parent?.type), "View");
+      }
+    }
+  }
+});
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const nl of ["\n", "\r\n"]) {
+    test(`ordinary progress rejects fragments and diagnostics (${phase}, ${nl === "\n" ? "LF" : "CRLF"})`, t => {
+      const { transformer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const line = codeReceiptRaw.trimStart();
+      const raw = nl.repeat(3) + line;
+      for (const text of [
+        ...[
+          "Plain text", "Garden", progressZh.slice(0, -1), "We reviewed `mint today.",
+          "Example output follows.", "这是一个回执示例。", "> The trial ended.",
+          "Warning: skipped range.", "警告：记录未保存。", "The task failed.",
+          "System Error: busy.", overloadedHead, "code: serverOverloaded.",
+          progressEn + nl + "Warning: skipped range.", progressZh + nl + "[acp-status]",
+          progressZh + nl + line + nl + progressEn,
+        ].map(body => raw + nl + body),
+        "Intro." + raw + nl + progressZh,
+        "> " + line + nl + progressZh,
+        "Inline " + line + nl + progressEn,
+        raw.slice(0, -1) + nl + progressZh,
+        raw.replace("] folded at", "; " + MEDIA_WARNING(1) + "] folded at") + nl + progressEn,
+      ]) {
+        assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
+      }
+    });
+  }
+}
+
+const protectedHeadingSamples = [
+  {
+    name: "zh",
+    ranges: ["m97101–m97136"],
+    blocks: 1,
+    tokens: 24680,
+    protectedRef: "m97135",
+    anchorRef: "m97132",
+    quote: "保留草稿 <TOKEN> 仅供核对",
+    foldedAt: "2036-11-08 09:42:17",
+    leadingBlankLines: 2,
+    heading: "### 🚀 温室 **`garden`** 已就绪，`check` 通过！",
+    diagLine: "常规的叶片诊断记录只用于比较生长速度，便于安排后续照料。",
+    secondLine: "第二行说明仍留在同一段落，引用 `nursery/log`。",
+    h4: "#### 下一步观察",
+    listLines: ["- 种子区", "  - 分组 `A/B` 已标记", "  - 湿度记录已归档", "- 灌溉表"],
+    closing: "请保留 **早班** 巡检并运行 `garden/run`。",
+    pseudoHeadings: [
+      "###温室 已就绪",
+      "####### 温室 已就绪",
+      "    ### 温室 已就绪",
+      "> ### 温室 已就绪",
+      "###",
+      "### ",
+      "### 🚀 温室 **garden 已就绪",
+      "### 🚀 温室 `check 通过",
+    ],
+    badHeadings: [
+      "### 诊断：发现异常",
+      "### ⚠ 警告：任务失败",
+      "### 回执示例",
+    ],
+    trailingDiagnostics: [
+      "警告：记录未保存。",
+      "错误：检查未通过。",
+      "失败：配置校验中止。",
+      "⚠ Error: trial failed",
+      "Warning: skipped range.",
+      "[acp-status]\nUNCOMPRESSED — 1.0K | 2 msgs\n[/acp-status]",
+      "[System Error] Selected model is at capacity.\n\ncode: serverOverloaded",
+    ],
+  },
+  {
+    name: "en",
+    ranges: ["m98412–m98459"],
+    blocks: 2,
+    tokens: 31940,
+    protectedRef: "m98458",
+    anchorRef: "m98441",
+    quote: "Draft <TOKEN> keep for review",
+    foldedAt: "2037-03-14 16:05:42",
+    leadingBlankLines: 1,
+    heading: "### 🌿 Orchard **`harbor`** is ready, `verify` passed!",
+    diagLine: "Routine leaf diagnostic notes help compare growth curves across both benches.",
+    secondLine: "Second line stays in the same paragraph with `tray-2`.",
+    h4: "#### Next checks",
+    listLines: ["- Bench layout", "  - Label `plot-a` updated", "  - Moisture log saved", "- Irrigation timer"],
+    closing: "Keep the **morning** pass on `harbor/run`.",
+    pseudoHeadings: [
+      "###Orchard ready",
+      "####### Orchard ready",
+      "    ### Orchard ready",
+      "> ### Orchard ready",
+      "###",
+      "### ",
+      "### 🌿 Orchard **harbor ready",
+      "### 🌿 Orchard `verify passed",
+    ],
+    badHeadings: [
+      "### Diagnostic: check failed",
+      "### ⚠ Warning: stopped",
+      "### Example receipt",
+    ],
+    trailingDiagnostics: [
+      "Warning: skipped range.",
+      "Error: failed to save.",
+      "⚠ Error: trial failed",
+      "[acp-status]\nUNCOMPRESSED — 1.0K | 2 msgs\n[/acp-status]",
+      "[System Error] Selected model is at capacity.\n\ncode: serverOverloaded",
+    ],
+  },
+] as const;
+
+type ProtectedHeadingSample = (typeof protectedHeadingSamples)[number];
+
+function buildProtectedHeadingReceipt(
+  sample: ProtectedHeadingSample,
+  overrides: {
+    protectedCount?: number;
+    quote?: string;
+    foldedAt?: string | null;
+    extraWarning?: string;
+  } = {},
+) {
+  const protectedCount = overrides.protectedCount ?? 1;
+  const quote = overrides.quote ?? sample.quote;
+  const foldedAt = overrides.foldedAt === undefined ? sample.foldedAt : overrides.foldedAt;
+  const extraWarning = overrides.extraWarning ? `; ${overrides.extraWarning}` : "";
+  const stamp = foldedAt === null ? "" : `] folded at ${foldedAt}`;
+  return (
+    `📦 [ACP] Compressed ${sample.ranges.join(", ")} → ${sample.blocks} block(s), ~${sample.tokens} tokens saved. `
+    + `Excluded ${protectedCount} protected message(s) ${sample.protectedRef} from compression range (recent/last-user zone) — `
+    + "they stay visible outside the new block; do not target them in another compress call. "
+    + `Last-user anchor (historical quote, NOT a new user message): ${sample.anchorRef} "${quote}".`
+    + extraWarning
+    + stamp
+  );
+}
+
+function buildProtectedHeadingBody(sample: ProtectedHeadingSample, newline: string) {
+  const rest = [
+    `${sample.diagLine}${newline}${sample.secondLine}`,
+    sample.h4,
+    sample.listLines.join(newline),
+    "---",
+    sample.closing,
+  ].join(newline + newline);
+  return { rest, body: `${sample.heading}${newline}${newline}${rest}${newline}` };
+}
+
+function assertNoQuoteOutsideRaw(
+  root: ReactTestInstance,
+  needles: readonly string[],
+  allowedRawNode?: ReactTestInstance,
+) {
+  const checkValue = (value: unknown, context: string) => {
+    if (typeof value === "string") {
+      for (const needle of needles) {
+        assert.equal(value.includes(needle), false, `${context} leaked ${JSON.stringify(needle)}`);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) checkValue(entry, context);
+    }
+  };
+  for (const node of root.findAll(() => true)) {
+    if (typeof node.type !== "string") continue;
+    for (const [key, value] of Object.entries(node.props)) {
+      if (key === "children" && node === allowedRawNode) continue;
+      checkValue(value, `<${node.type} ${key}>`);
+    }
+  }
+}
+
+for (const sample of protectedHeadingSamples) {
+  assert.ok(sample.quote.length <= 40, `${sample.name} quote exceeds 40 UTF-16 units`);
+  assert.notEqual(sample.protectedRef, sample.anchorRef, `${sample.name} protectedRef must differ from anchorRef`);
+  const forbidden = [sample.quote, "<TOKEN>", "&lt;TOKEN&gt;"];
+
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const newline of ["\n", "\r\n"]) {
+      const ending = newline === "\n" ? "LF" : "CRLF";
+      const receiptLine = buildProtectedHeadingReceipt(sample);
+      const raw = newline.repeat(sample.leadingBlankLines) + receiptLine;
+      const { body } = buildProtectedHeadingBody(sample, newline);
+      const trailing = newline + body;
+      const text = raw + trailing;
+
+      for (const locale of ["zh-CN", "en"]) {
+        const en = locale === "en";
+        for (const compact of [true, false]) {
+          const width = compact ? "352" : "775";
+          test(`protected anchor receipt keeps single-newline ATX heading Markdown outside (${sample.name}, ${phase}, ${ending}, ${locale}, ${width})`, async (t) => {
+            const { transformer, findRenderer } = mountClient(t);
+            const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+            const result = run({ item: { type: "assistant_message", text }, phase });
+            assert.ok(result, `expected compression-notice for ${sample.name} (${ending})`);
+            assert.equal(result.items.length, 1);
+            const [item] = result.items;
+            assert.equal(item.type, "plugin");
+            assert.equal(item.kind, "compression-notice");
+            assert.equal(item.version, 1);
+            const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+            assert.equal(data.leadingMarkdown, undefined);
+            assert.equal(data.raw, raw);
+            assert.equal(data.trailingMarkdown, trailing);
+            assert.equal(data.raw + data.trailingMarkdown, text);
+            assert.deepEqual(data.ranges, sample.ranges);
+            assert.equal(data.blocks, sample.blocks);
+            assert.equal(data.tokens, sample.tokens);
+            assert.equal(data.foldedAt, sample.foldedAt);
+            assert.deepEqual(data.mediaCounts, []);
+            assert.equal(data.skippedRanges, undefined);
+            assert.deepEqual(data.protectedGroups, [{ refs: [sample.protectedRef], anchorRef: sample.anchorRef }]);
+            assert.equal(data.hasOtherWarnings, false);
+
+            const blocksText = en
+              ? (sample.blocks === 1 ? "Compressed 1 block" : `Compressed ${sample.blocks} blocks`)
+              : `已压缩 ${sample.blocks} 块`;
+            const tokensFormatted = sample.tokens.toLocaleString(locale);
+            const savedText = en ? `~${tokensFormatted} tokens saved` : `约省 ${tokensFormatted} 个 token`;
+            const protectedHint = en ? "1 message kept" : "已保留 1 条消息";
+            const summaryText = `${blocksText} · ${savedText}`;
+            const headerLabel = `${summaryText} · ${protectedHint}`;
+            const visibleHeader = compact ? summaryText : headerLabel;
+
+            for (const light of [false, true]) {
+              const view = await renderPluginItem(t, item.kind, item.version, data, locale, {
+                compact,
+                light,
+                findRenderer,
+              });
+              for (const [expanded, original, press] of [
+                [false, false, null],
+                [true, false, 0],
+                [true, true, 1],
+                [true, false, 1],
+                [false, false, 0],
+              ] as const) {
+                if (press !== null) await view.pressButton(press);
+                const [header, toggle] = view.buttons();
+                assert.equal(view.buttons().length, expanded ? 2 : 1);
+                assert.equal(header.props["aria-expanded"], expanded);
+                assert.equal(header.props.accessibilityState.expanded, expanded);
+                assert.equal(header.props.accessibilityLabel, headerLabel);
+                assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+
+                const markdown = view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+                assert.deepEqual(markdown.map((n) => n.props.children), [trailing]);
+                assert.equal(header.parent!.findAll((n) => String(n.type) === "SdkMarkdown").length, 0);
+                const wrapViews = view.tree.root.findAll(
+                  (n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere",
+                );
+                assert.equal(wrapViews.length, 1);
+                assert.equal(markdown[0].parent, wrapViews[0]);
+
+                const rendered = view.text();
+                assert.ok(rendered.startsWith(visibleHeader));
+                assert.ok(rendered.endsWith(trailing));
+                assert.equal(rendered.split(body).length, 2);
+                assert.equal(rendered.split(sample.diagLine).length, 2);
+                for (const part of [...sample.ranges, sample.foldedAt, sample.protectedRef, sample.anchorRef]) {
+                  assert.equal(rendered.split(part).length - 1, Number(expanded) + Number(original));
+                }
+                if (expanded) {
+                  assert.match(rendered, en ? /Kept/ : /已保留/);
+                  assert.match(rendered, en ? /Anchor/ : /锚点/);
+                  assert.doesNotMatch(rendered, en ? /later message/i : /后续消息/);
+                } else {
+                  assert.equal(rendered, visibleHeader + trailing);
+                }
+
+                const rawNodes = view.tree.root.findAll(
+                  (n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === receiptLine,
+                );
+                assert.equal(rawNodes.length, Number(original));
+                assert.equal(rendered.split(receiptLine).length - 1, Number(original));
+                assert.equal(rendered.split(sample.quote).length - 1, Number(original));
+                assert.equal(rendered.split("<TOKEN>").length - 1, Number(original));
+                assertNoQuoteOutsideRaw(view.tree.root, forbidden, original ? rawNodes[0] : undefined);
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+}
+
+test("protected anchor receipt preserves 0 to 3 leading blank lines in raw losslessly", (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const schema = findRenderer("compression-notice", 1).schema;
+  for (const sample of protectedHeadingSamples) {
+    const receiptLine = buildProtectedHeadingReceipt(sample);
+    for (const newline of ["\n", "\r\n"]) {
+      const { body } = buildProtectedHeadingBody(sample, newline);
+      const trailing = newline + body;
+      for (const count of [0, 1, 2, 3]) {
+        const raw = newline.repeat(count) + receiptLine;
+        const text = raw + trailing;
+        const result = run({ item: { type: "assistant_message", text }, phase: "complete" });
+        assert.ok(result, `${sample.name} leading=${count} ${JSON.stringify(newline)}`);
+        const [item] = result.items;
+        assert.ok(item?.type === "plugin" && item.kind === "compression-notice");
+        const data = schema.parse(item.data) as CompressionNotice;
+        assert.equal(data.leadingMarkdown, undefined);
+        assert.equal(data.raw, raw);
+        assert.equal(data.trailingMarkdown, trailing);
+        assert.equal(data.raw + data.trailingMarkdown, text);
+      }
+    }
+  }
+});
+
+for (const sample of protectedHeadingSamples) {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const newline of ["\n", "\r\n"]) {
+      const ending = newline === "\n" ? "LF" : "CRLF";
+      test(`protected anchor receipt rejects truncated, pseudo-heading and diagnostic counterexamples (${sample.name}, ${phase}, ${ending})`, (t) => {
+        const { transformer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const receiptLine = buildProtectedHeadingReceipt(sample);
+        const raw = newline.repeat(sample.leadingBlankLines) + receiptLine;
+        const { rest, body } = buildProtectedHeadingBody(sample, newline);
+        const trailing = newline + body;
+        const secondReceipt = `📦 [ACP] Compressed m97001–m97005 → 1 block(s), ~100 tokens saved.] folded at ${sample.foldedAt}`;
+        for (const bad of [
+          raw.slice(0, -1) + trailing,
+          raw.slice(0, -4) + trailing,
+          newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { foldedAt: null }) + trailing,
+          newline.repeat(sample.leadingBlankLines) + receiptLine.slice(0, receiptLine.indexOf('".]')) + trailing,
+          newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { protectedCount: 2 }) + trailing,
+          newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { extraWarning: "Custom synthetic warning." }) + trailing,
+          newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { foldedAt: "2036-02-30 09:42:17" }) + trailing,
+          newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { quote: "x".repeat(41) }) + trailing,
+          `Inline ${receiptLine}${trailing}`,
+          `Intro paragraph.${newline}${newline}${receiptLine}${trailing}`,
+          `${raw}${trailing}${newline}${secondReceipt}`,
+          `${raw}\r${body}`,
+          ...sample.pseudoHeadings.map((h) => `${raw}${newline}${h}${newline}${newline}${rest}${newline}`),
+          `${raw}${newline}\`\`\`md${newline}${sample.heading}${newline}\`\`\`${newline}`,
+          ...sample.badHeadings.map((h) => `${raw}${newline}${h}${newline}${newline}${rest}${newline}`),
+          ...sample.trailingDiagnostics.map((d) => `${raw}${newline}${sample.heading}${newline}${newline}${d}${newline}`),
+        ]) {
+          assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad.slice(0, 140));
+        }
+      });
+    }
+  }
 }

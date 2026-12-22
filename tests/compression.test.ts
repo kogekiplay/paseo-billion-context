@@ -112,19 +112,204 @@ test("keeps a complete bold paragraph one newline after a clean initial receipt"
   }
 });
 
-test("a single newline never splits a partial, annotated or embedded receipt", () => {
-  const receipt = batch + stamp;
-  const title = "\n**The garden is ready!**";
-  for (let end = 0; end < receipt.length; end++) {
-    assert.equal(parseCompressionBeforeMarkdown(receipt.slice(0, end) + title), undefined, String(end));
+test("keeps prose starting with inline code one newline after a clean initial receipt", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    for (const raw of [success + stamp, newline + pair + stamp]) {
+      for (const body of [
+        "`garden/check.cjs` is ready, and `garden/task` (test `demo/{a,b}`) is running (`job-14`). "
+          + "Waiting before the `size / 1.5×` `test` run.",
+        "`薄荷`已发芽，接下来检查 `水分`。  " + newline,
+        "`seed` and `soil`" + newline + "are ready for `spring`.",
+        "`a + b` **matches** `c`." + newline.repeat(2) + "See [notes](https://example.invalid) for `d`.\t",
+      ]) {
+        const trailingMarkdown = newline + body;
+        const text = raw + trailingMarkdown;
+        assert.equal(parseCompression(text), undefined);
+        assert.equal(parseTrailingCompression(text), undefined);
+        const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+        assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+        assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+      }
+    }
   }
-  for (const prefix of ["Garden\n\n", "Example:\n", "---\n", "> ", "    ", "```txt\n", receipt + "\n"]) {
-    assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + title), undefined, prefix);
+});
+
+test("keeps complete sentences one newline after a clean initial receipt without changing either slice", () => {
+  const progress = "温室的新一轮观察已经完成，A区和B区的水量记录都已整理好。我会按光照/湿度重新归类这12组数据，"
+    + "再把薄荷、鸢尾和紫苏的生长趋势放在同一张图里，方便明天核对灌溉计划，并确认第二批的进度。";
+  for (const newline of ["\n", "\r\n"]) {
+    for (const raw of [success + stamp, newline + pair + stamp, newline.repeat(3) + pair + stamp]) {
+      for (const body of [
+        progress, "Plain text with `mint`.", "第一轮已完成！", "明天继续吗？", "3 beds are **ready**. Check `iris`?",
+        "Garden trial complete!",
+        ["Garden trial complete!", "", "See [notes](https://example.invalid) for details.  ",
+          "", "- Water `mint`", "- Check **iris**\t", ""].join(newline),
+      ]) {
+        const trailingMarkdown = newline + body;
+        const text = raw + trailingMarkdown;
+        assert.equal(parseCompression(text), undefined);
+        assert.equal(parseTrailingCompression(text), undefined);
+        const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+        assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+        assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+      }
+    }
+  }
+});
+
+test("keeps a protected anchor only in raw before an ATX heading and nested Markdown", () => {
+  const one = protection.replace("2 protected", "1 protected").replace("m00012, m00015", "m00006");
+  const excerpt = "<seed> fictional note </seed>";
+  for (const newline of ["\n", "\r\n"]) {
+    const raw = newline.repeat(2) + success + " " + one + anchor(excerpt) + stamp;
+    const trailingMarkdown = [
+      "", "### 🚀 温室 **`garden`** 已就绪，`check` 通过！", "",
+      "- 薄荷", "    - 使用 `probe` 诊断土壤湿度。  ", "    - 记录结果", "",
+      "---", "", "#### 叶片诊断", "", "We excluded 2 samples. See [notes](https://example.invalid).\t", "",
+    ].join(newline);
+    const text = raw + trailingMarkdown;
+    assert.equal(parseCompression(text), undefined);
+    assert.equal(parseTrailingCompression(text), undefined);
+    const parsed = parseCompressionBeforeMarkdown(text);
+    assert.ok(parsed);
+    assert.deepEqual(parsed, {
+      raw, trailingMarkdown, ranges: ["m00001–m00009"], blocks: 1, tokens: 250, foldedAt: time,
+      mediaCounts: [], hasOtherWarnings: false, protectedGroups: [{ refs: ["m00006"], anchorRef: "m00006" }],
+    });
+    assert.deepEqual(compressionSchema.parse(parsed), parsed);
+    assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+  }
+});
+
+test("accepts ATX levels one through six after plain and validated initial receipts", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    for (const raw of [
+      success + stamp, newline + batch + " " + media(2) + stamp, batch + " " + overlap + stamp,
+      batch + " " + [consumed, protection + anchor("mint") + truncated, media(1)].join("; ") + stamp,
+    ]) {
+      for (const title of ["# 🌿 Iris", "##\t**Roots**\t", "### `soil`", "####  葉 ###", "##### 5", "###### Журнал"]) {
+        for (const suffix of ["", newline, newline + "The diagnostics are in `notes`."]) {
+          const trailingMarkdown = newline + title + suffix;
+          const text = raw + trailingMarkdown;
+          const parsed = compressionSchema.parse(parseCompressionBeforeMarkdown(text));
+          assert.deepEqual(parsed, { ...parseCompression(raw), trailingMarkdown });
+          assert.equal(parsed.raw + parsed.trailingMarkdown, text);
+        }
+      }
+    }
+  }
+});
+
+test("waits for code and bold delimiters to close on the first ATX line while streaming", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const raw = success + stamp;
+    const start = raw + newline + "### 🌿 Orchard ";
+    for (const [partial, closing] of [
+      ["**harbor ready", "**"], ["`verify passed", "`"], ["**`orchard`*", "*"],
+      ["**harbor `**`", "**"], ["`verify` and `grow", "`"], ["``leaf`", "`"],
+    ]) {
+      assert.equal(parseCompressionBeforeMarkdown(start + partial), undefined, partial);
+      assert.equal(parseCompressionBeforeMarkdown(start + partial + newline + closing + " next"), undefined, partial);
+      assert.ok(parseCompressionBeforeMarkdown(start + partial + closing), partial);
+    }
+    assert.equal(parseCompressionBeforeMarkdown(start + "**`leaf`** ".repeat(5_000) + "**pending"), undefined);
+  }
+});
+
+test("keeps literal stars in heading code spans and leaves later Markdown untouched", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    const raw = newline + success + " " + protection + anchor("<seed>") + stamp;
+    for (const heading of [
+      "### 🌿 **`orchard`**，`verify` 通过！", "## `**` 表示加粗。", "# **`a**b`**，**就绪**！",
+      "#### ``a`**b`` ready",
+    ]) {
+      const trailingMarkdown = ["", heading, "", "- 诊断记录", "    - **下一步", "", "#### `notes"].join(newline);
+      assert.deepEqual(parseCompressionBeforeMarkdown(raw + trailingMarkdown), {
+        ...parseCompression(raw), trailingMarkdown,
+      });
+    }
+  }
+});
+
+test("ATX headings require an initial, complete stamped receipt and validated details", () => {
+  const receipt = batch + " " + protection + anchor("<leaf>") + stamp;
+  const trailing = "\n### Notes\n\nMore text.";
+  for (let end = 0; end < receipt.length; end++) {
+    assert.equal(parseCompressionBeforeMarkdown(receipt.slice(0, end) + trailing), undefined, String(end));
+  }
+  for (const prefix of ["Intro\n\n", "Example:\n", "---\n", "    ", "> ", "```\n", receipt + "\n"]) {
+    assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + trailing), undefined, prefix);
   }
   for (const line of [
-    batch, receipt.replace("2000", "2001"), receipt + " extra", receipt + stamp,
-    ...[media(2), protection, overlap, consumed, "New warning."].map(warning => batch + " " + warning + stamp),
-  ]) assert.equal(parseCompressionBeforeMarkdown(line + title), undefined, line);
+    batch, receipt + " ", receipt + stamp, receipt.replace("2000", "2001"), receipt.replace("01:", "24:"),
+    receipt.replace("2 protected", "1 protected"), receipt.replace('<leaf>".', "<leaf>"),
+    batch + " " + media(1) + "; Unknown warning." + stamp, batch + " " + overlap.slice(0, -1) + stamp,
+    batch + " " + dead("m00001..m00009", "m00002") + stamp,
+  ]) assert.equal(parseCompressionBeforeMarkdown(line + trailing), undefined, line);
+});
+
+test("a single newline rejects false headings, examples, quotes and additional notices", () => {
+  const receipt = success + stamp;
+  for (const body of [
+    "#", "## ", "###\t  ", "# ---", "### ###", "######\t***", "####### Notes", "##Notes", "#\u00a0Notes",
+    " # Notes", "\t# Notes", "> # Notes", "- # Notes", "# > Notes", "# “Notes”", "###\n\nMore text.",
+    "## Example output", "# 回执示例", "# Warning: partial", "# Compression FAILED", "## [WARN] pending",
+    "### Notes\rNext", "### Notes\u2028Next", "### Notes\u2029Next",
+    ...[
+      receipt, "📦 [ACP] Compre", "[acp-status]", "❌ failed", "⚠ pending", "Errors: partial",
+      "Warning: retry", "Diagnostics: partial", "告警：中断", "code: serverOverloaded", "[System Error] Busy.",
+      "#### **Warning: retry**", "[WARN] pending", "System Error: busy.", "Compression FAILED.",
+      "INVALID_ARGUMENT", "Skipped range (m00001..m00009)", "Range truncated", anchor("mint"), media(1),
+      "Example:", "> A quotation", "```txt\ncontent\n```",
+    ].map(suffix => "### Notes\n\n" + suffix),
+  ]) assert.equal(parseCompressionBeforeMarkdown(receipt + "\n" + body), undefined, body);
+});
+
+test("a single newline never splits a partial, annotated or embedded receipt before prose or bold text", () => {
+  const receipt = batch + stamp;
+  for (const trailing of ["\n**The garden is ready!**", "\r\n`mint` is ready.", "\n花园已经准备好了。"]) {
+    for (let end = 0; end < receipt.length; end++) {
+      assert.equal(parseCompressionBeforeMarkdown(receipt.slice(0, end) + trailing), undefined, String(end));
+    }
+    for (const prefix of ["Garden\n\n", "Example:\n", "---\n", "> ", "    ", "```txt\n", receipt + "\n"]) {
+      assert.equal(parseCompressionBeforeMarkdown(prefix + receipt + trailing), undefined, prefix);
+    }
+    for (const line of [
+      batch, receipt.replace("2000", "2001"), receipt + " extra", receipt + stamp,
+      ...[media(2), protection, overlap, consumed, "New warning."].map(warning => batch + " " + warning + stamp),
+    ]) assert.equal(parseCompressionBeforeMarkdown(line + trailing), undefined, line);
+  }
+});
+
+test("a single newline leaves ambiguous code, examples and diagnostics in Markdown", () => {
+  const receipt = "\n" + pair + stamp;
+  for (const body of [
+    " `mint` is ready.", "\t`mint` 已完成。", "> `mint` is ready.",
+    "`mint", "`mint` and `iris", "`mint` is ready.\n\nCheck `iris", "`mint\nleaf` is ready.",
+    "`` is ready.", "`   ` is ready.", "`mint`` is ready.", "`mint\\` is ready.",
+    "`mint`", "`mint` / `iris`.", "`mint` （`花园`）", "`size` × 1.5",
+    "`mint`\n\nThe garden is ready.", "```ts\ngrow()\n```", "`mint` is ready.\n\n~~~\nnotes\n~~~",
+    "`mint` is ready.\n> A quote", "`mint` is ready.\n    indented", "`Example` output.",
+    "`mint` 回执示例。", "`mint` failed.", "`mint` 诊断信息。", "`Warning`: pending.",
+    "`mint` is ready.\n\nDiagnostics: pending", "`mint` 已完成。\n警告：中断", "`mint` ⚠ pending.",
+    "`mint` is ready." + receipt, "`mint` is ready.\n📦 [ACP] Compre", "`mint` [acp-status]",
+  ]) assert.equal(parseCompressionBeforeMarkdown(receipt + "\n" + body), undefined, body);
+});
+
+test("a single newline leaves fragments, quoted prose, examples and diagnostics intact", () => {
+  const receipt = "\n\n\n" + pair + stamp;
+  for (const body of [
+    "Garden", "Plain text", "Growing, still", "Garden\n\nThe trial is complete.", "花园正在整理，",
+    " Garden is ready.", "\t已完成。", "> Garden is ready.", "“花园准备好了。”", "- Garden is ready.",
+    "Garden `mint.", "Garden `\nmint`.", "Garden `   `.", "Garden ``mint``.", "Garden is ready.\n\nSee `mint.",
+    "Garden is ready.\n> Quote", "Garden is ready.\n\n```txt\nOK\n```", "Here is an example.", "下面是回执示例。",
+    "Warning: pending.", "Skipped range (m00001..m00009).", "Excluded 2 messages.", "Range truncated.",
+    "Compression FAILED.", "错误：操作中断。", "检查失败。", "告警：操作中断。", anchor("mint").trimStart(),
+    "Garden is ready.\n\nDiagnostics: pending.", "Garden is ready.\n\ncode: serverOverloaded",
+    "Garden is ready.\n警告：中断", "Garden is ready.\n⚠ pending.", "Garden is ready.\n[System Error] Busy.",
+    "Garden is ready.\n[acp-status]", "Garden is ready.\n📦 [ACP] Compre", "Garden is ready." + receipt,
+    "Garden is ready.\n\n" + pair + stamp + afterReceipt, "Garden " + "a".repeat(20_000) + "`mint.",
+  ]) assert.equal(parseCompressionBeforeMarkdown(receipt + "\n" + body), undefined, body);
 });
 
 test("a single newline requires a whole bold prose paragraph and no diagnostic or example", () => {
@@ -203,6 +388,7 @@ test("never splits a partial, modified or extended single-newline capacity error
   for (const body of [
     "Plain text", "Errors: partial", "Warning: pending", " " + capacityError, "> " + capacityError,
     "Example:\n" + capacityError, "```txt\n" + capacityError + "\n```", capacityError.replace("System", "Server"),
+    capacityError.replace("[System Error] ", ""),
     capacityError.replace("capacity.", "capacity!"), capacityError.replace("serverOverloaded", "rateLimited"),
     capacityError.replace("\n\n", "\n"), capacityError.replace("\n\n", "\n\n\n"), capacityError.replace("\n", "\r\n"),
     capacityError + " ", capacityError + "\n", capacityError + "\nGarden", capacityError + "\nDiagnostics: retry",

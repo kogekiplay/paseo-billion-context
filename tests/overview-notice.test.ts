@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { overviewNoticeSchema, parseOverviewNotice, type OverviewNotice } from "../client/overview-notice.ts";
 import { staleCause } from "./fixtures/failure.ts";
+import { historyOverview } from "./fixtures/history-diagnostics.ts";
 import {
   climbing, completedNative, dead, falling, heavyOverview, largeOverview, pendingNative, plateau, ready,
   sampleOverview, startedHeavy, uncovered, underHarvest, waiting,
@@ -136,6 +137,119 @@ test("requires paired precise counts and correctly rounded percentages in the re
     { total: 8, precise: 1.5, percent: 19 }, { total: 8, precise: 1, percent: 12 },
     { total: 201, precise: 202, percent: 100 }, { total: 8, precise: 1, percent: 12.5 },
   ]) assert.equal(overviewNoticeSchema.safeParse({ ...base, retrievalQuality }).success, false, JSON.stringify(retrievalQuality));
+});
+
+const archive = historyOverview.slice(historyOverview.indexOf("PRE-COMPACTION ARCHIVE"), historyOverview.indexOf("\n\nCOMPRESSION CONFLICTS"));
+const conflicts = historyOverview.slice(historyOverview.indexOf("COMPRESSION CONFLICTS"), historyOverview.indexOf("\n\nPCK SELF"));
+const [ledger, fix] = conflicts.split("\n\n");
+const [header, bulk, single, advice] = ledger.split("\n");
+const historicalAdvice = "All events above are UNCONFIRMED signals older than 7 days (historical stock): history changes were observed but their cause was never identified, and no second compressor is confirmed. If the affected sessions are gone, clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+const afterStorage = (section: string) => sample.replace("PCK SELF", `${section}\n\nPCK SELF`);
+
+test("keeps full raw history diagnostics and only exposes independent counts alongside existing fields", () => {
+  for (const raw of [historyOverview, `---\n\n${title}\n${historyOverview}\n`.replaceAll("\n", "\r\n")]) {
+    const parsed = parseOverviewNotice(raw);
+    assert.deepEqual(parsed, {
+      ...parseOverviewNotice(largeOverview), raw,
+      archive: { total: 741 }, conflicts: { total: 2, active: 2, historical: 0, reaped: 698 },
+      unrecognizedPaths: { requests: 5, paths: 2 },
+    });
+    assert.deepEqual(overviewNoticeSchema.parse(parsed), parsed);
+    assert.doesNotMatch(JSON.stringify({ ...parsed, raw: undefined }), /b101|b2309|orphan-reap|demo\/stars/);
+  }
+});
+
+test("allows either history diagnostic alone and matches advice to the active count", () => {
+  const raw = afterStorage(archive.replaceAll("741", "1"));
+  assert.deepEqual(parseOverviewNotice(raw), { ...parseOverviewNotice(sample), raw, archive: { total: 1 } });
+  const one = conflicts.replace(bulk + "\n", "").replace("2 event", "1 event").replace("2 active", "1 active");
+  const historical = one.replace("1 active · 0 historical", "0 active · 1 historical").replace(advice, historicalAdvice);
+  const mixed = conflicts.replace("2 active · 0 historical", "1 active · 1 historical").replace("2032-02-29", "2030-01-01");
+  for (const [section, expected] of [
+    [one, { total: 1, active: 1, historical: 0, reaped: 1 }],
+    [historical, { total: 1, active: 0, historical: 1, reaped: 1 }],
+    [mixed, { total: 2, active: 1, historical: 1, reaped: 698 }],
+  ] as const) {
+    const raw = afterStorage(section).replace(/\n\nPCK SELF.+/, "");
+    assert.deepEqual(parseOverviewNotice(raw), { ...parseOverviewNotice(sample), raw, pckOff: false, conflicts: expected });
+  }
+});
+
+test("accepts ten fully listed events spanning exactly seven days and refuses hidden or extra rows", () => {
+  const heading = header.replace("2 event", "10 event").replace("2 active", "10 active");
+  const rows = Array.from({ length: 10 }, (_, index) =>
+    single.replace("b2309", `b${300 + index}`).replace("03-01", index === 9 ? "03-08" : "03-01"));
+  const complete = [heading, ...rows, advice, "", fix].join("\n");
+  assert.deepEqual(parseOverviewNotice(afterStorage(complete))?.conflicts,
+    { total: 10, active: 10, historical: 0, reaped: 10 });
+  const eleven = complete.replace("10 event", "11 event").replace("10 active", "11 active");
+  for (const section of [
+    complete.replace(advice, advice + "\nWARNING"),
+    eleven.replace(advice, single.replace("03-01", "03-08") + "\n" + advice),
+    eleven.replace(advice, "  … 1 earlier event(s); full list: the conflicts field of GET /__bili/stats\n" + advice),
+  ]) assert.equal(parseOverviewNotice(afterStorage(section)), undefined);
+});
+
+test("rejects unsupported archive reasons, detail lists, and misplaced or repeated history sections", () => {
+  for (const section of [
+    archive.slice(0, -1), archive.replace("741:", "740:"), archive.replace("741:", "b741 —"),
+    archive.replace("unannounced client history rewrite", "native compaction"), archive.replace("#2695", "#9999"),
+    archive.replace("  per-block", "  1: unknown\n  per-block"), archive.replace("true", "false"),
+    ...["0", "01", "-1", "1.5", "9007199254740992"].map(value => archive.replaceAll("741", value)),
+    archive + "\n\n" + archive, conflicts + "\n\n" + conflicts, conflicts + "\n\n" + archive,
+    archive + "\n\nCRITICAL ADVISORY\n\n" + conflicts, conflicts + "\n\nRESOLVER WEDGE SUSPECTED",
+    archive + "\n\n" + quality, fix, ledger, conflicts + "\n\n" + fix,
+  ]) assert.equal(parseOverviewNotice(afterStorage(section)), undefined, section.slice(0, 90));
+  for (const section of [archive, conflicts]) {
+    assert.equal(parseOverviewNotice(sample.replace("STORAGE —", section + "\n\nSTORAGE —")), undefined);
+    assert.equal(parseOverviewNotice(withPaths(empty, section)), undefined);
+    assert.equal(parseOverviewNotice(withPaths(sample, section)), undefined);
+    assert.equal(parseOverviewNotice(withPaths(historyOverview, section)), undefined);
+  }
+});
+
+test("rejects inconsistent or truncated event lists, invalid times and malformed or reused block IDs", () => {
+  for (const section of [
+    conflicts.replace("2 event", "3 event"), conflicts.replace("2 active", "1 active"),
+    conflicts.replace("0 historical", "1 historical"), conflicts.replace("0 historical", "00 historical"),
+    conflicts.replace("7 days", "8 days"), conflicts.replace("2 event", "02 event"),
+    conflicts.replace("2032-02-29", "2031-02-29"), conflicts.replace("2032-03-01", "2032-04-31"),
+    conflicts.replace("21:32:10Z", "24:32:10Z"), conflicts.replace("21:32:10Z", "21:60:10Z"),
+    conflicts.replace("21:32:10Z", "21:32:60Z"), conflicts.replace("21:32:10Z", "21:32:10.123Z"),
+    conflicts.replace("2032-03-01", "2032-03-07"), conflicts.replace(bulk + "\n" + single, single + "\n" + bulk),
+    conflicts.replace("697 zombie", "696 zombie"), conflicts.replace("1 zombie", "01 zombie"),
+    conflicts.replace("b101, b104", "b101, b101"), conflicts.replace("b101, b104", "b101,b104"),
+    ...["", "b0", "b01", "b-2", "b1.5", "b101", "b7", "b1, b2", "b" + "1".repeat(100_000)]
+      .map(id => conflicts.replace("b2309", id)),
+    conflicts.replace(single, bulk), conflicts.replace(single + "\n", ""),
+    conflicts.replace(single, single + "\n  … 1 earlier event(s); full list: the conflicts field of GET /__bili/stats"),
+  ]) assert.equal(parseOverviewNotice(afterStorage(section)), undefined);
+});
+
+test("leaves unfamiliar conflict warnings and altered advice, fixes or docs visible", () => {
+  for (const section of [
+    conflicts.replace("Diagnostic evidence", "Two compressors"), conflicts.replace("orphan-reap", "third-party-plugin"),
+    conflicts.replace("orphan-reap", "native-compaction"), conflicts.replace("3 consecutive", "4 consecutive"),
+    conflicts.replace("majority-absent", "missing"), conflicts.replace("#2695", "#1234"),
+    conflicts.replace(advice, historicalAdvice), conflicts.replace("2 active · 0 historical", "0 active · 2 historical"),
+    conflicts.replace("UNCONFIRMED", "CONFIRMED"), conflicts.replace(advice, advice + "\nURGENT"),
+    conflicts.replace(advice, advice.slice(0, -1)), conflicts.replace("\n\nFix", "\nFix"),
+    conflicts.replace("Fix (codex)", "Fix (other)"), conflicts.replace("=intercept", "=pass"),
+    conflicts.replace("docs/configuration.md", "docs/other.md"), conflicts.slice(0, -1),
+    conflicts.replace(fix, fix.split("\n")[0]), conflicts + "\n⚠ degraded",
+  ]) assert.equal(parseOverviewNotice(afterStorage(section)), undefined);
+});
+
+test("requires positive safe totals, matching event counts and no extra diagnostic data in the schema", () => {
+  const base = parseOverviewNotice(sample);
+  for (const archive of [{ total: 0 }, { total: 1.5 }, { total: 2 ** 53 }, { total: 1, ids: ["b1"] }]) {
+    assert.equal(overviewNoticeSchema.safeParse({ ...base, archive }).success, false);
+  }
+  const valid = { total: 2, active: 1, historical: 1, reaped: 3 };
+  for (const delta of [
+    { total: 0, active: 0, historical: 0 }, { total: 11, active: 10, reaped: 11 }, { total: 1 },
+    { active: -1, historical: 3 }, { active: 1.5, historical: 0.5 }, { reaped: 1 }, { reaped: 2 ** 53 }, { ids: ["b1"] },
+  ]) assert.equal(overviewNoticeSchema.safeParse({ ...base, conflicts: { ...valid, ...delta } }).success, false);
 });
 
 test("keeps zero-block heavy starts and distinguishes completed, undated and pending native rebases", () => {

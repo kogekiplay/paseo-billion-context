@@ -166,6 +166,8 @@ function OverviewDetails({
   }
   const hasActiveNudge = data.nudge === "active";
   const hasProcess = processParts.length > 0 || hasActiveNudge;
+  const archive = data.archive && data.archive.total > 0 ? data.archive : undefined;
+  const conflicts = data.conflicts && data.conflicts.total > 0 ? data.conflicts : undefined;
   const hostVersion = shortHost(data.surface);
   const traffic = data.unrecognizedPaths;
   const native = data.nativeCompaction;
@@ -175,6 +177,45 @@ function OverviewDetails({
 
   return (
     <>
+      {archive && (
+        <View style={warningStyle}>
+          <Text style={[noteStyle, noticeStyles.emphasis, noticeStyles.tabular]}>
+            {t("overviewArchive")} · {t("overviewArchiveBlocks", {
+              count: archive.total, countLabel: formatNumber(archive.total),
+            })}
+          </Text>
+          <Text style={noteStyle}>
+            {data.blocks.total > 0
+              ? t("overviewArchiveNote", {
+                count: archive.total,
+                active: t("overviewArchiveActiveBlocks", {
+                  count: data.blocks.total, countLabel: formatNumber(data.blocks.total),
+                }),
+              })
+              : t("overviewArchiveNoteNoActive", { count: archive.total })}
+          </Text>
+        </View>
+      )}
+      {conflicts && (
+        <View style={warningStyle}>
+          <Text style={[noteStyle, noticeStyles.emphasis, noticeStyles.tabular]}>
+            {t("overviewConflicts")} · {t("overviewConflictsCount", {
+              count: conflicts.total, countLabel: formatNumber(conflicts.total),
+            })}
+          </Text>
+          <Text style={[noticeStyles.tabular, styles.wrapText, mutedStyle]}>
+            {t("overviewConflictsBreakdown", {
+              active: formatNumber(conflicts.active),
+              historical: formatNumber(conflicts.historical),
+              reaped: t("overviewConflictsReaped", {
+                count: conflicts.reaped, countLabel: formatNumber(conflicts.reaped),
+              }),
+            })}
+          </Text>
+          <Text style={noteStyle}>{t("overviewConflictsNote")}</Text>
+          <Text style={[noteStyle, noticeStyles.emphasis]}>{t("overviewConflictsAdvice")}</Text>
+        </View>
+      )}
       {data.unknownRefs && (
         <View style={warningStyle}>
           <Text style={noteStyle}>{t("overviewUnknownRefsNote")}</Text>
@@ -444,6 +485,8 @@ function OverviewDetails({
 
 export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemProps<OverviewNotice>) {
   const { data } = item;
+  const archive = data.archive && data.archive.total > 0 ? data.archive : undefined;
+  const conflicts = data.conflicts && data.conflicts.total > 0 ? data.conflicts : undefined;
   const { t, locale } = useTranslation(messages);
   const formatNumber = (n: number) => n.toLocaleString(locale);
 
@@ -460,23 +503,52 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     ? t("overviewRangesShort", { count: data.ranges.total, countLabel: formatNumber(data.ranges.total) })
     : "";
 
-  const warnings = [
+  const otherWarnings = [
     data.unknownRefs && t("overviewUnknownRefs"),
     data.unrecognizedPaths && t("overviewUnrecognizedPaths"),
     data.deadRefs && t("overviewDeadRefs"),
     data.nativeCompaction && t("overviewNativeCompaction"),
     data.uncoveredHistory && t("overviewUncoveredHistory"),
-  ].filter(Boolean);
+  ].filter(Boolean) as string[];
+  const hasBothRisks = Boolean(archive && conflicts);
+  const compact = Boolean(layout?.compact);
+  const totalWarnings = Number(Boolean(archive)) + Number(Boolean(conflicts)) + otherWarnings.length;
+  const compactMulti = compact && totalWarnings > 1;
+  const visibleRiskWarnings = [
+    archive && t(compact && hasBothRisks ? "overviewArchiveCompact" : "overviewArchive"),
+    conflicts && t(compactMulti ? "overviewConflictsCompact" : "overviewConflicts"),
+  ].filter(Boolean) as string[];
+  const accessibleRiskWarnings = [
+    archive && t("overviewArchiveHeaderLabel", {
+      blocks: t("overviewArchiveHeaderBlocks", { count: archive.total, countLabel: formatNumber(archive.total) }),
+    }),
+    conflicts && t("overviewConflictsHeaderLabel", {
+      events: t("overviewConflictsCount", { count: conflicts.total, countLabel: formatNumber(conflicts.total) }),
+    }),
+  ].filter(Boolean) as string[];
+  const hasRisk = visibleRiskWarnings.length > 0;
+  const warnings = hasRisk
+    ? (compact && hasBothRisks ? visibleRiskWarnings : [...visibleRiskWarnings, ...otherWarnings])
+    : otherWarnings;
   const warning = warnings.join(" · ");
+  const accessibleWarning = [...accessibleRiskWarnings, ...otherWarnings].join(" · ");
   const sync = data.nativeCompaction ? t(data.nativeCompaction.pendingRebase ? "overviewSyncPending" : "overviewSynced") : "";
   const initial = data.analysis?.startedHeavy ? t("overviewStartedHeavy") : "";
   const title = t("overviewTitle");
-  const headerLabel = [title, warning, sync, initial, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
+  const headerLabel = hasRisk
+    ? [accessibleWarning, title, sync, initial, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ")
+    : [title, accessibleWarning, sync, initial, inputPart, blocksPart, rangesPart].filter(Boolean).join(" · ");
   // Give both warnings the full compact row. The accessible label retains all metadata.
-  const compactPair = layout?.compact && warnings.length > 1;
-  const summary = warning ? (
+  const compactPair = compact && warnings.length > 1;
+  const summary = hasRisk ? (
     <>
-      {!compactPair && `${layout?.compact ? t("overviewCompactTitle") : title} · `}
+      <Text style={[noticeStyles.warningText, { color: theme.colors.statusWarning }]}>{warning}</Text>
+      {!compactPair && ` · ${compact ? t("overviewCompactTitle") : title}`}
+      {sync && !compactPair && ` · ${sync}`}
+    </>
+  ) : warning ? (
+    <>
+      {!compactPair && `${compact ? t("overviewCompactTitle") : title} · `}
       <Text style={[noticeStyles.warningText, { color: theme.colors.statusWarning }]}>{warning}</Text>
       {sync && !compactPair && ` · ${sync}`}
     </>
