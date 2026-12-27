@@ -93,7 +93,7 @@ async function render(
   const Screen = screens.get(id);
   assert.ok(Screen);
   assert.equal(transformers.size, 1);
-  assert.equal(renderers.size, 6);
+  assert.equal(renderers.size, 8);
   const invoke = async (method: string, input: unknown) => {
     if (method === "proxy.status") {
       assert.deepEqual(input, id === "compression" ? { agentId: "agent-1" } : {});

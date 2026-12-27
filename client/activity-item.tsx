@@ -1,8 +1,13 @@
+import type { ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import type { ActivityNotice } from "./activity-notice.ts";
+import { Markdown } from "@getpaseo/plugin/client/ui";
+import { hasCredentialHint, type ActivityNotice } from "./activity-notice.ts";
 import { messages } from "./messages.ts";
 import { NoticeShell, noticeStyles, resolveMonoFont } from "./notice.tsx";
+
+type SearchEntry = Extract<ActivityNotice, { kind: "search-batch" }>["entries"][number]
+  | Extract<ActivityNotice, { kind: "search" }>;
 
 const generationKeys = {
   young: "activityGenYoung",
@@ -11,6 +16,12 @@ const generationKeys = {
 
 const WIDE_CHAR = /[\u1100-\u115F\u2E80-\u303E\u3040-\u33FF\u3400-\u4DBF\u4E00-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/u;
 const TIER_PART = /^(T[123]): (\S+) \(([1-9]\d{0,15}) blocks\)$/;
+
+const webMarkdownWrapStyle = {
+  minWidth: 0,
+  maxWidth: "100%",
+  overflowWrap: "anywhere",
+} as const;
 
 function charWidth(ch: string): number {
   return (ch.codePointAt(0) ?? 0) > 0xffff || WIDE_CHAR.test(ch) ? 2 : 1;
@@ -42,6 +53,22 @@ function resolveSearchQueryBudget(compact: boolean, isZh: boolean, originals: bo
   return isZh ? 18 : 16;
 }
 
+function renderWithTrailingMarkdown(
+  card: ReactNode,
+  trailingMarkdown: string | undefined,
+  platform?: "ios" | "android" | "web",
+) {
+  if (!trailingMarkdown) return card;
+  return (
+    <>
+      {card}
+      {platform === "web"
+        ? <View style={webMarkdownWrapStyle}><Markdown>{trailingMarkdown}</Markdown></View>
+        : <Markdown>{trailingMarkdown}</Markdown>}
+    </>
+  );
+}
+
 export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemProps<ActivityNotice>) {
   const { data } = item;
   const { t, locale } = useTranslation(messages);
@@ -52,6 +79,42 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
   const formatNumber = (n: number) => n.toLocaleString(locale);
   const isZh = locale.startsWith("zh");
   const listSeparator = isZh ? "、" : ", ";
+  const renderSurfaceRow = (surface?: string) => (
+    surface ? (
+      <View style={noticeStyles.metaRow}>
+        <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
+          {t("activityBlocksSurface")}
+        </Text>
+        <Text
+          selectable
+          style={[
+            noticeStyles.metaValue,
+            { fontFamily: monoFont, fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
+          ]}
+        >
+          {surface}
+        </Text>
+      </View>
+    ) : null
+  );
+  const renderBlockDetails = ({ surface, protectedMass }: Extract<ActivityNotice, { kind: "blocks" | "blocks-empty" }>) => (
+    <>
+      {renderSurfaceRow(surface)}
+      {protectedMass && (
+        <Text style={[
+          noticeStyles.note,
+          noticeStyles.tabular,
+          { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted },
+        ]}>
+          {t("overviewProtectedMass", {
+            tokens: protectedMass.total,
+            hard: formatNumber(protectedMass.hard),
+            zone: formatNumber(protectedMass.zone),
+          })}
+        </Text>
+      )}
+    </>
+  );
 
   if (data.kind === "blocks") {
     const summary = t("activityBlocksSummary", {
@@ -60,7 +123,7 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
       original: data.original,
       summary: data.summary,
     });
-    const showCountMeta = data.rows.length > 0 && data.rows.length < data.total;
+    const showCountMeta = data.rows.length < data.total;
     const formattedTiers = (() => {
       if (!data.tiers) return "";
       const parts = data.tiers.split(" | ");
@@ -118,22 +181,7 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
               </View>
             )}
 
-            {!!data.surface && (
-              <View style={noticeStyles.metaRow}>
-                <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
-                  {t("activityBlocksSurface")}
-                </Text>
-                <Text
-                  selectable
-                  style={[
-                    noticeStyles.metaValue,
-                    { fontFamily: monoFont, fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
-                  ]}
-                >
-                  {data.surface}
-                </Text>
-              </View>
-            )}
+            {renderBlockDetails(data)}
 
             {data.rows.length > 0 && (
               <View style={styles.blockList}>
@@ -142,6 +190,7 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
                   const genLabel = row.generation ? (genKey ? t(genKey) : row.generation) : "";
                   const hasAge = Boolean(row.generation);
                   const metaParts = [
+                    row.retired ? t("activityBlockRetired") : "",
                     t("activityBlockMsgs", { count: row.count, countLabel: formatNumber(row.count) }),
                     hasAge ? t("activityBlockAge", { age: formatNumber(row.age) }) : "",
                     hasAge && genLabel ? genLabel : "",
@@ -233,44 +282,90 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     );
   }
 
-  if (data.kind === "search") {
-    const countLabel = formatNumber(data.count);
-    const formatSummary = (query: string) =>
-      data.originals
-        ? t("activitySearchOriginals", { count: data.count, query, countLabel })
-        : t("activitySearchBlocks", { count: data.count, query, countLabel });
-    const queryBudget = resolveSearchQueryBudget(Boolean(layout?.compact), isZh, data.originals);
-    const compactQuery = clipByWidth(data.query, queryBudget);
-    const summary = formatSummary(compactQuery);
-    const headerLabel = formatSummary(data.query);
-    const detailResult = data.originals
-      ? t("activitySearchDetailOriginals", { count: data.count, countLabel })
-      : t("activitySearchDetailBlocks", { count: data.count, countLabel });
+  if (data.kind === "blocks-empty") {
+    const summary = t("activityBlocksEmptySummary");
 
     return (
       <NoticeShell
         theme={theme}
         layout={layout}
+        icon="Layers"
+        singleLine
+        summary={summary}
+        headerLabel={summary}
+        raw={data.raw}
+        renderDetails={() => (
+          <>
+            <Text
+              style={[
+                noticeStyles.note,
+                { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
+              ]}
+            >
+              {t("activityBlocksEmptyDetail")}
+            </Text>
+            {renderBlockDetails(data)}
+          </>
+        )}
+      />
+    );
+  }
+
+  function searchDetail(entry: SearchEntry): string {
+    const session = entry.historical ? `${t("activitySearchHistorical")} · ` : "";
+    if (entry.kind === "search-empty") return session + t("activitySearchEmptyDetail");
+    const values = { count: entry.count, countLabel: formatNumber(entry.count) };
+    if (entry.kind === "search-miss") {
+      const scope = t(entry.originals ? "activitySearchScopeOriginals" : "activitySearchScope");
+      return session + t("activitySearchMissDetail", values) + (isZh ? "" : " ") + scope;
+    }
+    return session + t(entry.originals ? "activitySearchDetailOriginals" : "activitySearchDetailBlocks", values);
+  }
+
+  if (data.kind === "search") {
+    const countLabel = formatNumber(data.count);
+    const hasTrailing = Boolean(data.trailingMarkdown);
+    const sensitiveQuery = hasCredentialHint(data.query);
+    const hideTitleQuery = hasTrailing || sensitiveQuery || Boolean(data.pendingSearch || data.historical);
+    const noQuerySummary = data.originals
+      ? t("activitySearchOriginalsNoQuery", { count: data.count, countLabel })
+      : t("activitySearchBlocksNoQuery", { count: data.count, countLabel });
+    const formatSummary = (query: string) =>
+      data.originals
+        ? t("activitySearchOriginals", { count: data.count, query, countLabel })
+        : t("activitySearchBlocks", { count: data.count, query, countLabel });
+    const summary = hideTitleQuery
+      ? noQuerySummary
+      : formatSummary(clipByWidth(data.query, resolveSearchQueryBudget(Boolean(layout?.compact), isZh, data.originals)));
+    const headerLabel = hideTitleQuery ? noQuerySummary : formatSummary(data.query);
+
+    const card = (
+      <NoticeShell
+        theme={theme}
+        layout={layout}
         icon="Search"
+        singleLine={hideTitleQuery}
         summary={summary}
         headerLabel={headerLabel}
         raw={data.raw}
         renderDetails={() => (
           <>
-            <View style={noticeStyles.metaRow}>
-              <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
-                {t("activitySearchQueryLabel")}
-              </Text>
-              <Text
-                selectable
-                style={[
-                  noticeStyles.metaValue,
-                  { fontFamily: monoFont, fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
-                ]}
-              >
-                {data.query}
-              </Text>
-            </View>
+            {!hideTitleQuery && (
+              <View style={noticeStyles.metaRow}>
+                <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
+                  {t("activitySearchQueryLabel")}
+                </Text>
+                <Text
+                  selectable
+                  style={[
+                    noticeStyles.metaValue,
+                    { fontFamily: monoFont, fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
+                  ]}
+                >
+                  {data.query}
+                </Text>
+              </View>
+            )}
 
             <View style={noticeStyles.metaRow}>
               <Text style={[noticeStyles.metaLabel, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
@@ -282,23 +377,110 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
                   { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
                 ]}
               >
-                {detailResult}
+                {searchDetail(data)}
               </Text>
             </View>
           </>
         )}
       />
     );
+    return renderWithTrailingMarkdown(card, data.trailingMarkdown, layout?.platform);
+  }
+
+  if (data.kind === "search-batch") {
+    const countLabel = formatNumber(data.entries.length);
+    const summary = t("activitySearchBatchSummary", {
+      count: data.entries.length,
+      countLabel,
+    });
+
+    const card = (
+      <NoticeShell
+        theme={theme}
+        layout={layout}
+        icon="Search"
+        singleLine
+        summary={summary}
+        headerLabel={summary}
+        raw={data.raw}
+        renderDetails={() => (
+          <>
+            {data.entries.map((entry, index) => (
+              <View key={index} style={noticeStyles.metaRow}>
+                <Text
+                  style={[
+                    noticeStyles.metaLabel,
+                    noticeStyles.tabular,
+                    { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted },
+                  ]}
+                >
+                  {t("activitySearchBatchItemLabel", { index: formatNumber(index + 1) })}
+                </Text>
+                <Text
+                  style={[
+                    noticeStyles.metaValue,
+                    { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
+                  ]}
+                >
+                  {searchDetail(entry)}
+                </Text>
+              </View>
+            ))}
+          </>
+        )}
+      />
+    );
+    return renderWithTrailingMarkdown(card, data.trailingMarkdown, layout?.platform);
+  }
+
+  function noteCard(icon: string, summary: string, detail: string) {
+    return (
+      <NoticeShell
+        theme={theme}
+        layout={layout}
+        icon={icon}
+        singleLine
+        summary={summary}
+        headerLabel={summary}
+        raw={data.raw}
+        renderDetails={() => (
+          <Text
+            style={[
+              noticeStyles.note,
+              { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground },
+            ]}
+          >
+            {detail}
+          </Text>
+        )}
+      />
+    );
+  }
+
+  if (data.kind === "search-pending") {
+    return noteCard("Search", t("activitySearchPendingSummary"), t("activitySearchPendingDetail"));
+  }
+  if (data.kind === "search-empty" || data.kind === "search-miss") {
+    const summary = t(data.kind === "search-empty" ? "activitySearchEmptySummary" : "activitySearchMissSummary");
+    return renderWithTrailingMarkdown(noteCard("Search", summary, searchDetail(data)), data.trailingMarkdown, layout?.platform);
   }
 
   const countLabel = formatNumber(data.count);
+  if (data.kind === "expand-images") {
+    if (!data.count) return noteCard("Image", t("activityImagesEmpty"), t("activityImagesEmptyDetail"));
+    const summary = t(data.ref ? "activityImagesRestored" : "activityImagesList", { count: data.count, countLabel });
+    const detail = data.ref ? `${t("activityImagesSource")} · ${data.ref}` : t("activityImagesListDetail");
+    return noteCard("Image", summary, detail);
+  }
+
   const summary = t("activityExpandSummary", {
     count: data.count,
     id: data.id,
     countLabel,
   });
-  const fullHint = data.range || (data.full ? t("activityExpandFullHint") : "");
-  const compactHint = data.range ? clipByWidth(data.range, layout?.compact ? 18 : 36) : (data.full ? t("activityExpandFullHint") : "");
+  const showFull = data.full && data.count > 0;
+  const fullHint = data.range || (showFull ? t("activityExpandFullHint") : "");
+  const compactHint = data.range ? clipByWidth(data.range, layout?.compact ? 18 : 36) : fullHint;
   const headerLabel = [summary, fullHint].filter(Boolean).join(" · ");
 
   return (
@@ -339,11 +521,22 @@ export function ActivityNoticeItem({ item, theme, layout }: PluginTimelineItemPr
               ]}
             >
               {t("activityExpandCountValue", { count: data.count, countLabel })}
-              {data.full && (
+              {showFull && (
                 <Text style={{ color: colors.foregroundMuted }}>{` · ${t("activityExpandFullDetail")}`}</Text>
               )}
             </Text>
           </View>
+
+          {data.count === 0 && (
+            <Text style={[noticeStyles.note, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foreground }]}>
+              {t("activityExpandEmpty")}
+            </Text>
+          )}
+          {data.derived && (
+            <Text style={[noticeStyles.note, { fontSize: smallSize, lineHeight: detailLineHeight, color: colors.foregroundMuted }]}>
+              {t("activityExpandDerived")}
+            </Text>
+          )}
 
           {!!data.range && (
             <View style={noticeStyles.metaRow}>

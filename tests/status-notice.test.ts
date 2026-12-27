@@ -118,6 +118,28 @@ const rangesWithUnrefed = [
   "[/acp-status]",
 ].join("\n");
 
+test("accepts a verified protected-mass ledger only at the end of a scoped report and confines excerpts to raw", () => {
+  const mass = "PROTECTED MASS — ~7.4K tok in this context are outside every compress offer right now: "
+    + "hard ~7.4K tok (19 msg(s), protection-bound — no numeric ref to cite) + zone 0 tok (0 msg(s), held by the "
+    + 'protected recent window; they leave the zone as the context moves on). Top carriers: tool:exec "private-carrier" '
+    + "(~3.5K tok), tool:exec (~2K tok), assistant (800 tok).";
+  for (const report of [list, rangesWithUnrefed]) {
+    const insert = (section: string) => report.replace("\n[/acp-status]", "\n\n" + section + "\n[/acp-status]");
+    assert.equal(parseStatusNotice("    " + insert(mass)), undefined);
+    assert.equal(parseStatusNotice("---\r\n\t" + insert(mass)), undefined);
+    for (const nl of ["\n", "\r\n"]) {
+      const raw = insert(mass).replaceAll("\n", nl);
+      const parsed = statusNoticeSchema.parse(parseStatusNotice(raw));
+      assert.deepEqual(parsed, { ...parseStatusNotice(report), raw });
+      assert.doesNotMatch(JSON.stringify({ ...parsed, raw: undefined }), /private-carrier/);
+    }
+    for (const invalid of [
+      mass.slice(0, -1), mass + "\nWarning!", mass + "\n\n" + mass, mass.replace("0 msg", "1 msg"),
+      mass.replace("~3.5K", "0"), mass.replace("19 msg", "01 msg"), mass.replace("outside every", "inside every"),
+    ]) assert.equal(parseStatusNotice(insert(invalid)), undefined);
+  }
+});
+
 test("parses uncompressed ranges listing with unrefed hard protection, non-monotonic ref span, LF/CRLF and optional wrappers", () => {
   const bodyOnly = rangesWithUnrefed.slice(title.length + 1);
   for (const raw of [

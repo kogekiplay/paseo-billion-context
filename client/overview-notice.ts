@@ -1,17 +1,26 @@
 import { z } from "zod";
 import { staleRefCause } from "./failure-notice.ts";
+import { parseProtectedMass, tokenBounds } from "./status-notice.ts";
 
 const count = z.int().nonnegative();
 const positive = z.int().positive();
 const percent = z.int().min(0).max(100);
 const tokens = z.string().regex(/^(?:0|[1-9]\d{0,2}|[1-9]\d{0,12}\.\dK)$/);
 const portion = z.object({ tokens, percent });
+const integer = /(?:0|[1-9]\d{0,15})/.source;
+const decimal = String.raw`${integer}(?:\.\d{1,22})?`;
+
+// Raw JS numeric interpolation emits the shortest round-trippable spelling.
+function canonicalNumber(text: string): boolean {
+  const value = Number(text);
+  return Math.abs(value) <= Number.MAX_SAFE_INTEGER && String(value) === text;
+}
 
 // Context analysis uses fmtKtok, not the breakdown's one-decimal notation.
 // Below 10K the hourly slopes are printed as raw numbers, including negative inflow.
 const analysisTokens = z.string().regex(/^(?:[1-9]\d{0,3}|[1-9]\d{1,12}K)$/);
-const hourlyRate = z.string().regex(/^(?:[1-9]\d{1,12}K|-?(?:0|[1-9]\d{0,15})(?:\.\d{1,16})?)$/)
-  .refine(value => value.endsWith("K") || (Number(value) < 10000 && String(Number(value)) === value));
+const hourlyRate = z.string().regex(new RegExp(String.raw`^(?:[1-9]\d{1,12}K|-?${decimal})$`))
+  .refine(value => value.endsWith("K") || (Number(value) < 10000 && canonicalNumber(value)));
 
 function analysisBounds(value: string): [number, number] {
   if (!value.endsWith("K")) return [Number(value), Number(value)];
@@ -53,6 +62,23 @@ const deadSpan = new RegExp(`^${ref}(?:–${ref})?$`);
 // Bili only prints the last ten events. An abbreviated ledger could hide a
 // confirmed conflict, and its full reap count cannot be reconstructed.
 const maxConflictEvents = 10;
+const rangeFields = {
+  range: z.string(), count: positive, tokens, users: positive.optional(), dangerous: z.literal(true).optional(),
+};
+const overviewRange = z.union([
+  z.strictObject({ ...rangeFields, toolPercent: percent, textPercent: percent }),
+  z.strictObject({ ...rangeFields, protectedTokens: tokens, compressibleTokens: tokens.optional() }),
+]).refine(row => {
+  if (row.users && row.users > row.count) return false;
+  if ("toolPercent" in row) return row.toolPercent + row.textPercent === 100;
+  if (row.protectedTokens === "0" || row.compressibleTokens === "0") return false;
+  if (!row.compressibleTokens) return !row.dangerous && !row.users && row.tokens === row.protectedTokens;
+  if (row.count < 2 || row.users === row.count) return false;
+  const [totalMin, totalMax] = tokenBounds(row.tokens);
+  const [low, high] = tokenBounds(row.compressibleTokens);
+  const [protectedMin, protectedMax] = tokenBounds(row.protectedTokens);
+  return low + protectedMin <= totalMax && high + protectedMax >= totalMin;
+});
 
 export const overviewNoticeSchema = z.object({
   raw: z.string(),
@@ -67,9 +93,19 @@ export const overviewNoticeSchema = z.object({
       id: z.string(), tier: z.string(), original: tokens, summary: tokens, count, topic: z.string(),
     })),
   }),
+  retired: z.strictObject({ total: positive, summary: tokens }).optional(),
+  protectedMass: z.strictObject({ total: shortTokens, hard: count, zone: count }).optional(),
+  forkSkipped: positive.optional(),
+  keepalive: z.strictObject({ pings: count, lastHitMinutes: count.optional() }).optional(),
   billed: z.object({
     input: count, estimated: count.optional(), ratio: z.string().regex(/^\d+\.\d×$/).optional(),
-    ageMinutes: count.optional(), bounded: z.boolean(),
+    ageMinutes: count.optional(), bounded: z.boolean(), estimateLow: z.literal(true).optional(),
+  }).refine(({ estimateLow, input, estimated, ratio, ageMinutes }) => {
+    if (!estimateLow) return true;
+    if (!estimated || (ageMinutes !== undefined && ageMinutes < 2)) return false;
+    // The upstream threshold uses the unrounded ratio, even when the display rounds up to 1.5×.
+    const actual = input / estimated;
+    return actual >= 1.5 && ratio === `${actual.toFixed(1)}×`;
   }).optional(),
   analysis: z.object({
     commits: count.optional(), tokens: z.string().optional(), injects: count.optional(), duration: z.string().optional(),
@@ -84,11 +120,10 @@ export const overviewNoticeSchema = z.object({
     distillation: distillationVerdict.optional(),
   }).optional(),
   nudge: z.enum(["idle", "active"]).optional(),
+  pressure: z.enum(["emergency", "overLimit", "escalation", "lowMass"]).optional(),
   ranges: z.object({
     total: count,
-    rows: z.array(z.object({
-      range: z.string(), count, tokens, toolPercent: percent, textPercent: percent, users: count.optional(),
-    })),
+    rows: z.array(overviewRange),
   }).optional(),
   uncoveredHistory: z.object({
     messages: positive, runs: positive, tokens: shortTokens,
@@ -99,17 +134,25 @@ export const overviewNoticeSchema = z.object({
   }).optional(),
   nativeCompaction: nativeCompaction.optional(),
   unknownRefs: z.literal(true).optional(),
+  store: z.strictObject({
+    items: count, hits: count, calls: count, delivered: positive.optional(), dropped: positive.optional(),
+    rangeRestores: positive.optional(),
+  }).refine(({ items, hits, calls, delivered, dropped }) =>
+    (items > 0 || calls > 0) && hits <= calls && (delivered ?? 0) + (dropped ?? 0) <= hits).optional(),
+  blockSpans: positive.optional(),
   retrievalQuality: z.strictObject({
     total: positive, precise: positive.optional(), percent: percent.optional(),
   }).refine(({ total, precise, percent }) => precise === undefined
     ? percent === undefined
     : precise <= total && percent === Math.round((precise / total) * 100)).optional(),
   storage: z.string().optional(),
+  cacheRoutingBlocked: z.strictObject({ destinations: positive.max(64) }).optional(),
   archive: z.strictObject({ total: positive }).optional(),
   conflicts: z.strictObject({
     total: positive.max(maxConflictEvents), active: count, historical: count, reaped: positive,
   }).refine(({ total, active, historical, reaped }) => active + historical === total && reaped >= total).optional(),
   pckOff: z.boolean(),
+  undecryptedTunnels: positive.optional(),
   unrecognizedPaths: z.object({
     requests: z.int().positive(),
     paths: z.int().positive(),
@@ -174,8 +217,67 @@ function parseBlocks(parts: string[]): OverviewNotice["blocks"] | undefined {
   return blocks;
 }
 
+const retiredHeader = /^RETIRED BLOCKS — ([1-9]\d{0,8}) out of the resident view \((\S+) summary kept off the wire\)$/;
+const retiredRow = /^  b([1-9]\d{0,8}) \(T[123]\)  (\S+) summary  ([1-9]\d{0,15}) msgs  "(.+)"$/;
+const retiredAdvice = "  acp_restore({ blockId }) puts a block back into the view; decompress/search_context work on retired blocks as usual.";
+
+function parseRetired(section: string, blocks: OverviewNotice["blocks"], known: Map<string, number>): OverviewNotice["retired"] {
+  const [heading, ...lines] = section.split("\n");
+  const header = retiredHeader.exec(heading);
+  if (!header || lines.pop() !== retiredAdvice || !tokens.safeParse(header[2]).success) return;
+  const total = Number(header[1]);
+  const summary = header[2];
+  if (lines.at(-1)?.startsWith("  ...")) {
+    const hidden = total - (lines.length - 1);
+    if (hidden <= 0 || lines.pop() !== `  ... and ${hidden} more retired blocks not shown`) return;
+  } else if (lines.length !== total) return;
+  // Both lists use the same limit. A clipped list reveals that limit.
+  if (!lines.length || (total > lines.length && blocks.rows.length > lines.length)) return;
+  if (blocks.total > blocks.rows.length && lines.length !== Math.min(total, blocks.rows.length)) return;
+  let previous = 0;
+  let min = 0;
+  let max = 0;
+  for (const line of lines) {
+    const row = retiredRow.exec(line);
+    if (!row || !row[4].trim() || !Number.isSafeInteger(Number(row[3])) || !tokens.safeParse(row[2]).success) return;
+    const id = "b" + row[1];
+    if (known.has(id) || Number(row[1]) <= previous) return;
+    previous = Number(row[1]);
+    known.set(id, Number(row[3]));
+    const [low, high] = tokenBounds(row[2]);
+    min += low;
+    max += high;
+  }
+  const [low, high] = tokenBounds(summary);
+  if (min > high || (lines.length === total && max < low)) return;
+  return { total, summary };
+}
+
+const forkSkipped = /^FORK ADOPTION SKIPPED — this session forked from [\w.:/@+-]+ with ([1-9]\d{0,8}) parent block\(s\) \(~(?:0|[1-9]\d{0,12})K tokens\) NOT inherited because forkAdoption is disabled; the parent's already-folded history replays raw and will re-fold from scratch\. Set "forkAdoption": true \(or BILI_FORK_ADOPTION=1\) and restart bili — the recorded lineage link lets the startup sweep inherit those blocks\.$/;
+const keepalive = /^CACHE KEEPALIVE: armed tier=(?:interval:([1-9]\d{0,15})ms|(?:1h|5m)(?:\(assumed\))?|5m\(no-breakpoints\)) cadence=((?:0|[1-9]\d{0,12})(?:min|s)) · pings=(0|[1-9]\d{0,15})(?: · last-hit (0|[1-9]\d{0,15})m ago)?$/;
+
+function parseKeepalive(section: string): OverviewNotice["keepalive"] {
+  const match = keepalive.exec(section);
+  if (!match) return;
+  const [, interval, cadence, pings, lastHit] = match;
+  if (lastHit && pings === "0") return;
+  if (interval) {
+    const ms = Number(interval);
+    if (!Number.isSafeInteger(ms) || cadence !== (ms >= 60000 ? `${Math.round(ms / 60000)}min` : `${Math.round(ms / 1000)}s`)) return;
+  } else if (cadence.endsWith("s")) {
+    if (parseInt(cadence, 10) > 60) return;
+  } else {
+    const minutes = parseInt(cadence, 10);
+    if (!minutes || minutes > (section.includes("tier=5m") ? 5 : 60)) return;
+  }
+  return { pings: Number(pings), ...(lastHit && { lastHitMinutes: Number(lastHit) }) };
+}
+
 const noRanges = "Compressible ranges: none offered right now — context growth has not reached the compression-nudge threshold, so nothing is worth folding yet. Continue the task; the live table appears once growth arms the nudge.";
-const rangeRow = /^  (m\d{5,7}–m\d{5,7})  ([1-9]\d{0,15}) msgs  (\S+) \[tool (100|[1-9]?\d)% \| text (100|[1-9]?\d)%\](?: · ([1-9]\d{0,15}) user msg(s?))?$/;
+const rangeRow = /^  (m\d{5,7}–m\d{5,7})  ([1-9]\d{0,15}) msgs  (\S+) \[([^\]]+)\](?: · ([1-9]\d{0,15}) user msg(s?))?(  ⚠️ NOT recommended unless you are certain\.)?$/;
+const breakdownRow = /^tool (100|[1-9]?\d)% \| text (100|[1-9]?\d)%$/;
+const protectedRow = /^PROTECTED: ((?:[\w.:-]+(?:, [\w.:-]+)*)?) — not compressible$/;
+const mixedRow = /^(\S+) compressible \| (\S+) protected: ((?:[\w.:-]+(?:, [\w.:-]+)*)?)$/;
 
 function parseRanges(section: string): OverviewNotice["ranges"] {
   if (section === noRanges) return { total: 0, rows: [] };
@@ -186,21 +288,33 @@ function parseRanges(section: string): OverviewNotice["ranges"] {
   for (const line of lines) {
     const entry = rangeRow.exec(line);
     if (!entry) return;
-    const [, range, size, tokens, tool, text, users, plural] = entry;
+    const [, range, size, tokens, detail, users, plural, caution] = entry;
     const count = Number(size);
     // The kernel counts by position. Only the displayed endpoints are sorted,
     // so their numeric distance places no upper bound on the message count.
     const endpoints = refPair.exec(range);
     if (!endpoints || Number(endpoints[1]) > Number(endpoints[2])) return;
-    if ((endpoints[1] === endpoints[2]) !== (count === 1) || Number(tool) + Number(text) !== 100) return;
+    if ((endpoints[1] === endpoints[2]) !== (count === 1)) return;
     if (users && (Number(users) > count || plural !== (users === "1" ? "" : "s"))) return;
-    rows.push({ range, count, tokens, toolPercent: Number(tool), textPercent: Number(text), ...(users && { users: Number(users) }) });
+    const row = { range, count, tokens, ...(users && { users: Number(users) }), ...(caution && { dangerous: true as const }) };
+    const ordinary = breakdownRow.exec(detail);
+    if (ordinary) {
+      rows.push({ ...row, toolPercent: Number(ordinary[1]), textPercent: Number(ordinary[2]) });
+      continue;
+    }
+    const mixed = mixedRow.exec(detail);
+    const names = mixed?.[3] ?? protectedRow.exec(detail)?.[1];
+    if (names === undefined) return;
+    const tools = names ? names.split(", ") : [];
+    if (tools.length > count - Number(!!mixed) || new Set(tools).size !== tools.length) return;
+    rows.push({ ...row, protectedTokens: mixed?.[2] ?? tokens, ...(mixed && { compressibleTokens: mixed[1] }) });
   }
   return { total: rows.length, rows };
 }
 
 const tip = 'Tip: call again with scope:"uncompressed" for the compressible-ranges listing (view:"messages" drills into individual refs)';
 const billing = /^BILLED INPUT \((upstream usage|overflow arm \(bounded\))\): ([1-9]\d{0,15}) tok(?:, measured ([1-9]\d{0,15})m ago)?(?: · est-view total ([1-9]\d{0,15}) tok · ratio (\d{1,16}\.\d×))?$/;
+const estimateLowSuffix = "\nNOTE: the token figures in the report above are local estimates and run well below what upstream actually bills (tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; use the breakdown only to locate what to compress.";
 const analysisHeading = "CONTEXT ANALYSIS (this process's lifetime):";
 const init = /^init: (?:[01]\d|2[0-3]):[0-5]\d — \d+ msgs \/ \d+\.\d[KM]iB inbound ≈ \d+K? tok(?: · largest: [\w-]+\/[\w-]+(?: [\w.-]+)? ≈\d+K? tok)?$/;
 const injects = /^injects: (\d{1,16}) in (\d+m|\d+(?:\.\d)?h)(?: · idle gates: mass \d+× \/ growth \d+× \/ cadence \d+× \/ other \d+×)?$/;
@@ -256,9 +370,79 @@ function parseAnalysis(section: string): OverviewNotice["analysis"] {
   return analysis;
 }
 
-// Keep pressure, escalation, and unfamiliar reasons visible in the original message.
-const idle = /^Nudge: idle — (?:max compressible \d+ < threshold \d+(?:; growth -?\d+ < floor \d+)?|growth -?\d+ < floor \d+|max compressible \d+, growth -?\d+)(?:, ready: T[123] \d+(?: blocks \(count\))?(?:, T[123] \d+(?: blocks \(count\))?){0,2})?(?:, blocked: T[123] \(cadence\)(?:, T[123] \(cadence\)){0,2})?$/;
-const active = /^Nudge: ACTIVE — (?:T1 effective \d+ >= \d+, growth -?\d+|(?:T2 distill|T3 condense) ready: \d+ tier-[12] blocks (?:>= tier[23]Trigger \d+ \(\d+ tokens\)|\(\d+ tokens\) >= \d+(?: \(1\.5x\))?(?: and > T2 \d+)?(?: and > T1 effective \d+)?)), usage \d+%(?: \[first-sight mass\])?(?: \[T1 harvest stall\])?$/;
+// decideNudge subtracts two metered values. Only the growth delta is
+// signed. Both its absorbed debt and the ratio-derived floor can be fractional.
+const growthGate = new RegExp(
+  String.raw`^growth (-?${decimal})(?: \+ absorbed (${decimal}) (?:held \(single abort, #5293\)|across (${integer}) aborts))? < floor (${decimal})$`,
+);
+const idleGrowth = new RegExp(String.raw`^max compressible \d+, growth -?${decimal}$`);
+const idleHints = /^(?:, ready: (T[123] \d+(?: blocks \(count\))?(?:, T[123] \d+(?: blocks \(count\))?){0,2}))?(?:, blocked: (T[123] \(cadence\)(?:, T[123] \(cadence\)){0,2}))?$/;
+const idleEscalation = /^in escalation band \(usage >= \d+%\) but T2 \d+ \/ T3 \d+ pending < half of T1 threshold \d+ — no distill target to name$/;
+const active = new RegExp(
+  String.raw`^(?:T1 effective \d+ >= \d+, growth -?${decimal}`
+  + String.raw`|T2 distill ready: \d+ tier-1 blocks (?:>= tier2Trigger \d+ \(\d+ tokens\)|\(\d+ tokens\) >= \d+(?: \(1\.5x\))?(?: and > T1 effective \d+)?)`
+  + String.raw`|T3 condense ready: \d+ tier-2 blocks (?:>= tier3Trigger \d+ \(\d+ tokens\)|\(\d+ tokens\) >= \d+(?: \(1\.5x\))? and > T2 \d+(?: and > T1 effective \d+)?))`
+  + String.raw`, usage \d+%(?: \[first-sight mass\])?(?: \[T1 harvest stall\])?$`,
+);
+const activePressure = /^(EMERGENCY|OVER-LIMIT) (?:T1: max effective pending \d+|T[23] distill: max pending \d+ \(T1 effective \d+, T2 \d+, T3 \d+\)), usage \d+%(?: \[first-sight mass\])?(?: \[T1 harvest stall\])?$/;
+const activeEscalation = /^ESCALATION (T2 distill|T3 condense): usage \d+% in the escalation band \(>= \d+%\), \d+ tier-([12]) blocks \(\d+ tokens\) >= half of T1 threshold \d+ \(T1 effective \d+, T([23]) \d+\)(?: \[first-sight mass\])? \[escalation band\]$/;
+const idlePressure = /^(EMERGENCY|OVER-LIMIT): usage \d+% but (?:no tier has effective compressible content \(T1 effective 0, T2 \d+, T3 \d+\) — nudge suppressed to avoid offering ranges below minCompressRange|max pending \d+ < min benefit \d+ tokens \(T1 effective \d+, T2 \d+, T3 \d+\) — suppressed: rewriting below the benefit floor reclaims almost nothing while usage stays high; truncate\.threshold remains the safety valve|the meter reading is estimate-grade \(no billing sample landed this cycle, max pending \d+\) — pressure injection held \(estimate round [1-9]\d* of [1-9]\d*\) until a usage-grade reading decides or the estimate-hold backstop elapses; hard-overflow backstop unaffected)$/;
+const pressureNote = /^PRESSURE NOTE: billed input sits at (\d+)% of the [1-9]\d*-token window while max compressible mass is only ~\d+ tokens — little left to fold\. Repeated small folds rewrite the prefix \(forfeiting cache hits\) while reclaiming almost nothing; continue the task instead of folding again unless pressure climbs further\.$/;
+
+function parseIdle(reason: string): "idle" | "escalation" | undefined {
+  const hintsStart = reason.search(/, (?:ready|blocked): |$/);
+  const hints = idleHints.exec(reason.slice(hintsStart));
+  if (!hints) return;
+  const ready = hints[1]?.split(", ") ?? [];
+  const tiers = new Set(ready.map((part) => part.slice(0, 2)));
+  if (tiers.size !== ready.length || ready.some((part) => part.startsWith("T1 ") && part.endsWith("(count)"))) return;
+  let previous = "";
+  for (const entry of hints[2]?.split(", ") ?? []) {
+    const tier = entry.slice(0, 2);
+    if (tier <= previous || !tiers.has(tier)) return;
+    previous = tier;
+  }
+  const conditions = reason.slice(0, hintsStart).split("; ");
+  if (conditions.length === 1 && idleGrowth.test(conditions[0])) return "idle";
+  const mass = /^max compressible (\d+) < threshold (\d+)$/.exec(conditions[0]);
+  if (mass && Number(mass[1]) < Number(mass[2])) conditions.shift();
+  const growth = growthGate.exec(conditions[0]);
+  if (growth) {
+    const [, delta, absorbed, aborts, floor] = growth;
+    if (Number(delta) >= Number(floor) || (absorbed && !Number(absorbed)) || (aborts && Number(aborts) < 2)) return;
+    conditions.shift();
+  }
+  if (!conditions.length) return "idle";
+  if (conditions.length === 1 && idleEscalation.test(conditions[0])) return "escalation";
+}
+
+function parseNudge(section: string): Pick<OverviewNotice, "nudge" | "pressure"> | undefined {
+  const [line, note, ...extra] = section.split("\n");
+  const match = /^Nudge: (idle|ACTIVE) — (.+)$/.exec(line);
+  if (!match || extra.length) return;
+  const [, state, reason] = match;
+  for (const [value] of section.matchAll(/-?\d+(?:\.\d+)?/g)) {
+    if (!canonicalNumber(value)) return;
+  }
+  const nudge = state === "idle" ? "idle" : "active";
+  const pressure = (nudge === "idle" ? idlePressure : activePressure).exec(reason);
+  if (note !== undefined) {
+    const usage = pressureNote.exec(note);
+    if (!usage || nudge !== "idle" || Number(usage[1]) < 60) return;
+  }
+  if (pressure) return { nudge, pressure: pressure[1] === "EMERGENCY" ? "emergency" : "overLimit" };
+  if (nudge === "idle") {
+    const parsed = parseIdle(reason);
+    if (!parsed) return;
+    if (parsed === "escalation") return { nudge, pressure: parsed };
+    return note ? { nudge, pressure: "lowMass" } : { nudge };
+  }
+  if (active.test(reason)) return { nudge };
+  const escalation = activeEscalation.exec(reason);
+  if (escalation && escalation[2] + escalation[3] === (escalation[1] === "T2 distill" ? "13" : "22")) {
+    return { nudge, pressure: "escalation" };
+  }
+}
 
 const historyHeader = /^UNCOVERED HISTORY — ([1-9]\d{0,15}) msg\(s\) across ([1-9]\d{0,15}) run\(s\), (\S{1,14}) tok, sit outside every active block and are absent from the Compressible-ranges list above \(older than the protected recent window\): /;
 const historyFooter = '. They keep going upstream raw (runs may sit below the fold-size gate — named for visibility, not as fold suggestions); inspect their rows with scope:"uncompressed".';
@@ -341,6 +525,64 @@ function parseNativeCompaction(section: string): OverviewNotice["nativeCompactio
 
 const unknownRefsNotice = `FOLD BASE GENERATION MISMATCH — last compress failure: ${staleRefCause}. The refs that failed do not exist in this session's current ref space; the Compressible-ranges list above was re-derived from the current view — compress only ranges it lists. If refs keep failing, start a fresh conversation.`;
 
+const storeLine = /^STORE \(CCR\) — (0|[1-9]\d{0,15}) item\(s\) · (\S+) stored · (\S+) saved on wire · retrieved (0|[1-9]\d{0,15})\/(0|[1-9]\d{0,15})(?: \((100|[1-9]?\d)%\))?(?: · delivered ([1-9]\d{0,15}))?(?: · dropped ([1-9]\d{0,15}))?(?: · range-restored ([1-9]\d{0,15}))?$/;
+
+function validBytes(label: string): boolean {
+  if (/^(?:0|[1-9]\d{0,3})B$/.test(label)) return parseInt(label, 10) < 1024;
+  if (/^[1-9]\d{0,3}\.\dKiB$/.test(label)) return parseFloat(label) <= 1024;
+  return /^[1-9]\d{0,9}\.\dMiB$/.test(label) && parseFloat(label) * 1024 ** 2 <= Number.MAX_SAFE_INTEGER;
+}
+
+function parseStore(section: string): OverviewNotice["store"] {
+  const match = storeLine.exec(section);
+  if (!match) return;
+  const [, items, stored, saved, hits, calls, rate, delivered, dropped, restored] = match;
+  if (!validBytes(stored) || !validBytes(saved)) return;
+  const expected = Number(calls) ? String(Math.round((Number(hits) / Number(calls)) * 100)) : undefined;
+  if (rate !== expected) return;
+  return {
+    items: Number(items), hits: Number(hits), calls: Number(calls),
+    ...(delivered && { delivered: Number(delivered) }), ...(dropped && { dropped: Number(dropped) }),
+    ...(restored && { rangeRestores: Number(restored) }),
+  };
+}
+
+// coveredRefSpan shows up to five runs per block; its ellipsis counts
+// omitted messages. The outer ellipsis counts blocks beyond the first 12.
+function parseBlockSpans(section: string, known: Map<string, number>, active: number): number | undefined {
+  const tail = / \(\+([1-9]\d{0,8}) more\)$/.exec(section);
+  const rows = section.slice("BLOCK SPANS — ".length, tail?.index).split(" · ", 13);
+  const total = rows.length + Number(tail?.[1] ?? 0);
+  if (rows.length !== Math.min(12, total) || total > active) return;
+  const seen = new Set<string>();
+  let unlisted = active - known.size;
+  for (const row of rows) {
+    const match = /^(b[1-9]\d{0,8})=([m\d–, ]+?)(?: …\+([1-9]\d{0,6}) more)?(?: ⚡ext)?$/.exec(row);
+    if (!match || seen.has(match[1])) return;
+    const [, id, refs, omitted] = match;
+    seen.add(id);
+    if (!known.has(id) && --unlisted < 0) return;
+    const runs = refs.split(", ", 6);
+    if (runs.length > 5 || (omitted && runs.length !== 5)) return;
+    let previous = -1;
+    let size = Number(omitted ?? 0);
+    for (const run of runs) {
+      const span = deadSpan.exec(run);
+      if (!span) return;
+      const start = Number(span[1]);
+      const end = Number(span[2] ?? span[1]);
+      if (start <= previous + 1 || (span[2] && end <= start)) return;
+      size += end - start + 1;
+      previous = end;
+    }
+    if (size > (known.get(id) ?? 9_999_999) || (omitted && previous + 1 + Number(omitted) > 9_999_999)) return;
+    // A span can identify an active block omitted by the shorter display
+    // limit. The archive and orphan-reap ledger must also exclude that ID.
+    if (!known.has(id)) known.set(id, size);
+  }
+  return total;
+}
+
 const retrievalQualityLine = /^RETRIEVAL QUALITY — whole-block restores: ([1-9]\d{0,15}) total(?:, ([1-9]\d{0,15}) had a cheaper precise path available \((100|[1-9]?\d)%\))?$/;
 
 const storageModes = new Map([
@@ -350,7 +592,42 @@ const storageModes = new Map([
   ["STORAGE — storage: shadow (dual-write dry-run → index.db)", "shadow"],
 ]);
 
-const archiveSection = /^PRE-COMPACTION ARCHIVE — ([1-9]\d{0,15}) block\(s\): content left the session history \(client native compaction or an unannounced history rewrite\) and decompress is unavailable\.\n  \1: covered substrate destroyed by unannounced client history rewrite \(#2695\)\n  per-block ids \+ reasons: acp_status\(\{ archiveDetail: true \}\)$/;
+const archiveHeader = /^PRE-COMPACTION ARCHIVE — ([1-9]\d{0,8}) block\(s\): content left the session history \(client native compaction or an unannounced history rewrite\) and decompress is unavailable\.$/;
+const archiveReasons = new Set([
+  "covered substrate destroyed by unannounced client history rewrite (#2695)",
+  "content replaced by client native compaction summary",
+]);
+
+function parseArchive(section: string, known: Map<string, number>): OverviewNotice["archive"] {
+  const [heading, ...lines] = section.split("\n", 53);
+  const header = archiveHeader.exec(heading);
+  if (!header) return;
+  const total = Number(header[1]);
+  const seen = new Set<string>();
+  if (lines.at(-1) === "  per-block ids + reasons: acp_status({ archiveDetail: true })") {
+    lines.pop();
+    let previous = total;
+    let remaining = total;
+    for (const line of lines) {
+      const row = /^  ([1-9]\d{0,8}): (.+)$/.exec(line);
+      if (!row || !archiveReasons.has(row[2]) || seen.has(row[2]) || Number(row[1]) > previous) return;
+      seen.add(row[2]);
+      previous = Number(row[1]);
+      remaining -= previous;
+    }
+    if (remaining !== 0) return;
+  } else {
+    if (total > 50 && lines.pop() !== `  (+${total - 50} more; showing first 50 of ${total})`) return;
+    if (lines.length !== Math.min(total, 50)) return;
+    for (const line of lines) {
+      const row = /^  (b[1-9]\d{0,8}) — (.+)$/.exec(line);
+      if (!row || !archiveReasons.has(row[2]) || seen.has(row[1]) || known.has(row[1])) return;
+      seen.add(row[1]);
+    }
+  }
+  return { total };
+}
+
 const conflictHeader = /^COMPRESSION CONFLICTS — ([1-9]\d?) event\(s\) in this session \((0|[1-9]\d?) active · (0|[1-9]\d?) historical; active = within 7 days\)\. Diagnostic evidence that something outside bili touched this conversation — how strong that evidence is is tiered below:$/;
 const orphanReap = /^  \[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\dZ)\] orphan-reap — reaped ([1-9]\d{0,8}) zombie fold block\(s\) \[([b\d, ]+)\]: covered substrate majority-absent for 3 consecutive passes \(#2695\)$/;
 const conflictTime = z.iso.datetime({ precision: 0 });
@@ -359,7 +636,7 @@ const historicalAdvice = "All events above are UNCONFIRMED signals older than 7 
 const conflictFix = `Fix (codex): BILI_CODEX_COMPACT=intercept by default: bili intercepts codex compaction in every form — explicit (/compact, /responses/compact, compaction_trigger) and the inline auto-compact that transits as an ordinary turn detected by its SUMMARIZATION_PROMPT template (#3008) — if you set pass, remove the override; a compaction bili merely observed (pass/gate) is rebased post-hoc (#2372)
 docs/configuration.md → "Detecting other compression plugins (#1206)"`;
 
-function parseConflicts(section: string, blocks: OverviewNotice["blocks"]): OverviewNotice["conflicts"] {
+function parseConflicts(section: string, known: Map<string, number>): OverviewNotice["conflicts"] {
   // Header, events, advice and one extra line to detect overflow.
   const [heading, ...lines] = section.split("\n", maxConflictEvents + 3);
   const header = conflictHeader.exec(heading);
@@ -369,7 +646,7 @@ function parseConflicts(section: string, blocks: OverviewNotice["blocks"]): Over
   const historical = Number(header[3]);
   if (total > maxConflictEvents || lines.length !== total + 1 || lines.pop() !== (active ? activeAdvice : historicalAdvice)) return;
 
-  const seen = new Set(blocks.rows.map(row => row.id));
+  const seen = new Set(known.keys());
   let reaped = 0;
   let previous = -Infinity;
   let firstActive = Infinity;
@@ -398,7 +675,66 @@ function parseConflicts(section: string, blocks: OverviewNotice["blocks"]): Over
   return { total, active, historical, reaped };
 }
 
+// pck-probe.ts tracks up to 64 distinct origin/model pairs, sends the
+// latest five, and lists at most eight unique sessions per pair. Keep all
+// identifiers inside the original notice, including on the accessibility path.
+const blockedRoute = /^CACHE ROUTING KEY BLOCKED \(instance-level\): upstream (\S+)(?: \(model ([\w./:@+~-]+)\))? rejects OpenAI's prompt_cache_key body field — confirmed ([1-9]\d{0,15})× by A\/B retry since process start \(request with the key → 400, identical request without it → accepted\); bili withholds the key there until restart\.(?: Affected session\(s\): ([\w.:/@+~-]+(?:, [\w.:/@+~-]+){0,7})\.)?$/;
+const moreRoutes = /^…([1-9]\d?) more destination\(s\): GET \/__bili\/status field pckSuppressions\.$/;
+const routingAdvice = "If this destination is your relay/account pool, its prefix-cache affinity for the listed sessions may degrade until restart.";
+
+function validOrigin(origin: string): boolean {
+  // normalizeUpstreamOrigin also preserves a bare relay hostname.
+  if (!/^(?:https?:\/\/)?(?:[a-z\d_][a-z\d_.-]*|\[[a-f\d:.]+\])(?::\d{1,5})?$/.test(origin)) return false;
+  try {
+    const url = origin.includes("://") ? origin : "https://" + origin;
+    return new URL(url).origin === url;
+  } catch {
+    return false;
+  }
+}
+
+function parseBlockedRoutes(section: string): OverviewNotice["cacheRoutingBlocked"] {
+  const lines = section.split("\n", 8);
+  if (lines.pop() !== routingAdvice) return;
+  const overflow = moreRoutes.exec(lines.at(-1) ?? "");
+  if (overflow) lines.pop();
+  if (!lines.length || lines.length > 5 || (overflow && lines.length !== 5)) return;
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const match = blockedRoute.exec(line);
+    if (!match) return;
+    const [, origin, model, confirmations, affected] = match;
+    const pair = origin + " " + (model ?? "");
+    if (!validOrigin(origin) || seen.has(pair) || !Number.isSafeInteger(Number(confirmations))) return;
+    seen.add(pair);
+    const sessions = affected?.split(", ") ?? [];
+    if (sessions.length > Number(confirmations) || new Set(sessions).size !== sessions.length) return;
+    if (sessions.some(session => session.endsWith("."))) return;
+  }
+  return { destinations: lines.length + Number(overflow?.[1] ?? 0) };
+}
+
 const pckNotice = `PCK SELF-STAMPING OFF BY DEFAULT (instance-level, #5079): bili no longer adds OpenAI's prompt_cache_key to requests on its own. If your upstream routes prefix cache by this key (relays such as workbuddy panel/hub, account pools), turn it back on: set "promptCache": {"routing": "auto"} in billion-context.json or use the web UI switch (or ACP_PROMPT_CACHE_ROUTING=auto) — otherwise traffic may route randomly and miss the prefix cache. Direct official-API users can ignore this.`;
+
+const trafficHeader = /^UNDECRYPTED TRAFFIC \(instance-level\): ([1-9]\d{0,15}) CONNECT tunnel\(s\) to host\(s\) outside the MITM whitelist were blind-relayed since instance start — that traffic was never decrypted, so it never entered any session and CANNOT be compressed \(/;
+const trafficFooter = '). To compress such a client: add its model domain to "mitm".domains in billion-context.json, restart bili, and make the client trust bili\'s root CA. Exact per-host counts: the blindTunnels field of GET /__bili/stats.';
+
+function parseUndecryptedTraffic(section: string): number | undefined {
+  const match = trafficHeader.exec(section);
+  if (!match || !section.endsWith(trafficFooter)) return;
+  const total = Number(match[1]);
+  const seen = new Set<string>();
+  let previous = total;
+  let remaining = total;
+  for (const entry of section.slice(match[0].length, -trafficFooter.length).split(", ")) {
+    const hit = /^([\w.-]+|\[[a-f\d:.]+\])×([1-9]\d{0,15})$/.exec(entry);
+    if (!hit || seen.has(hit[1]) || Number(hit[2]) > previous || !validOrigin(hit[1])) return;
+    seen.add(hit[1]);
+    previous = Number(hit[2]);
+    remaining -= previous;
+  }
+  if (!remaining) return total;
+}
 
 const pathsHeader = /^UNRECOGNIZED PATHS \(instance-level\): ([1-9]\d{0,15}) request\(s\) to ([1-9]\d{0,15}) path\(s\) matched no known protocol \(\/chat\/completions, \/llm_raw_chat, \/v1\/messages, \/responses, …\) since instance start — they were relayed byte-for-byte and CANNOT be compressed \(/;
 const pathsFooter = "). If you expected compression here, that endpoint's path is not in bili's protocol table. Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.";
@@ -436,7 +772,7 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
   if (!text.includes("[acp-status]") || !text.includes("CONTEXT BREAKDOWN")) return;
   const body = text.replaceAll("\r\n", "\n").trimEnd();
   const opening = prefix.exec(body);
-  if (!opening || !body.endsWith(suffix)) return;
+  if (!opening || !body.endsWith(suffix) || /[\r\u2028\u2029]/.test(body)) return;
 
   // Consume whole sections in wire order. Never skip unrecognized lines.
   const parts = body.slice(opening[0].length, -suffix.length).split(/\n[ \t]*\n/);
@@ -460,22 +796,45 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
     summaries: { tokens: usage[5], percent: Number(usage[6]) },
     top, blocks, pckOff: false,
   };
+  const knownBlocks = new Map(blocks.rows.map(row => [row.id, row.count]));
+  if (parts[0]?.startsWith("RETIRED BLOCKS")) {
+    notice.retired = parseRetired(parts.shift()!, blocks, knownBlocks);
+    if (!notice.retired) return;
+  }
+  const activeBlocks = blocks.total + (notice.retired?.total ?? 0);
   if (parts[0] === tip) parts.shift();
-  const billed = billing.exec(parts[0]);
+  if (parts[0]?.startsWith("PROTECTED MASS")) {
+    notice.protectedMass = parseProtectedMass(parts.shift()!);
+    if (!notice.protectedMass) return;
+  }
+  const fork = forkSkipped.exec(parts[0]);
+  if (fork && !activeBlocks) {
+    notice.forkSkipped = Number(fork[1]);
+    parts.shift();
+  }
+  const estimateLow = parts[0]?.endsWith(estimateLowSuffix);
+  const billed = billing.exec(estimateLow ? parts[0].slice(0, -estimateLowSuffix.length) : parts[0]);
   if (billed) {
     parts.shift();
     const [, source, input, age, estimated, ratio] = billed;
     notice.billed = {
       input: Number(input), bounded: source === "overflow arm (bounded)",
       ...(age && { ageMinutes: Number(age) }), ...(estimated && { estimated: Number(estimated), ratio }),
+      ...(estimateLow && { estimateLow: true }),
     };
+  }
+  if (parts[0]?.startsWith("CACHE KEEPALIVE")) {
+    notice.keepalive = parseKeepalive(parts.shift()!);
+    if (!notice.keepalive) return;
   }
   if (parts[0]?.startsWith(analysisHeading)) {
     notice.analysis = parseAnalysis(parts.shift()!);
     if (!notice.analysis) return;
   }
-  if (idle.test(parts[0]) || active.test(parts[0])) {
-    notice.nudge = parts.shift()!.startsWith("Nudge: idle") ? "idle" : "active";
+  if (parts[0]?.startsWith("Nudge:")) {
+    const nudge = parseNudge(parts.shift()!);
+    if (!nudge) return;
+    Object.assign(notice, nudge);
   }
   if (parts[0]?.startsWith("Compressible ranges")) {
     notice.ranges = parseRanges(parts.shift()!);
@@ -497,6 +856,10 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
     notice.unknownRefs = true;
     parts.shift();
   }
+  if (parts[0]?.startsWith("STORE (CCR)")) {
+    notice.store = parseStore(parts.shift()!);
+    if (!notice.store) return;
+  }
   const quality = retrievalQualityLine.exec(parts[0]);
   if (quality) {
     parts.shift();
@@ -505,23 +868,34 @@ export function parseOverviewNotice(text: string): OverviewNotice | undefined {
       total: Number(total), ...(precise && { precise: Number(precise), percent: Number(percent) }),
     };
   }
+  if (parts[0]?.startsWith("BLOCK SPANS — ")) {
+    notice.blockSpans = parseBlockSpans(parts.shift()!, knownBlocks, activeBlocks);
+    if (!notice.blockSpans) return;
+  }
   const storage = storageModes.get(parts[0]);
   if (storage) {
     notice.storage = storage;
     parts.shift();
-    const archive = archiveSection.exec(parts[0]);
-    if (archive) {
-      notice.archive = { total: Number(archive[1]) };
-      parts.shift();
+    if (parts[0]?.startsWith("PRE-COMPACTION ARCHIVE")) {
+      notice.archive = parseArchive(parts.shift()!, knownBlocks);
+      if (!notice.archive) return;
     }
     if (parts[0]?.startsWith("COMPRESSION CONFLICTS")) {
-      notice.conflicts = parseConflicts(parts.shift()!, blocks);
+      notice.conflicts = parseConflicts(parts.shift()!, knownBlocks);
       if (!notice.conflicts || parts.shift() !== conflictFix) return;
+    }
+    if (parts[0]?.startsWith("CACHE ROUTING KEY BLOCKED")) {
+      notice.cacheRoutingBlocked = parseBlockedRoutes(parts.shift()!);
+      if (!notice.cacheRoutingBlocked) return;
     }
   }
   if (parts[0] === pckNotice) {
     notice.pckOff = true;
     parts.shift();
+  }
+  if (parts[0]?.startsWith("UNDECRYPTED TRAFFIC")) {
+    notice.undecryptedTunnels = parseUndecryptedTraffic(parts.shift()!);
+    if (!notice.undecryptedTunnels) return;
   }
   if (parts[0]?.startsWith("UNRECOGNIZED PATHS")) {
     notice.unrecognizedPaths = parseUnrecognizedPaths(parts.shift()!);

@@ -142,7 +142,7 @@ const unrefedAllWorking = /^: ([1-9]\d{0,15}) newest = working memory; all ([1-9
 const unrefedOlderDetail = /^: (?:([1-9]\d{0,15}) newest = working memory; )?the ([1-9]\d{0,15}) older exchange\(s\) are consumed by any fold that spans their position \(cite the refs on either side\)$/;
 const unrefedOtherLine = /^  other: ([1-9]\d{0,15}) msg\(s\), (\S+) — hard protection \(unrecoverable media \/ protectedTools\)$/;
 
-function tokenBounds(value: string): [number, number] {
+export function tokenBounds(value: string): [number, number] {
   if (!value.endsWith("K")) {
     const n = Number(value);
     return [n, n];
@@ -429,9 +429,64 @@ function parseRangesStatus(raw: string, lines: string[], start: number): RangesS
   }).data;
 }
 
+// This opt-in ledger follows every buildStatusReport view. Only counts
+// and the aggregate token label may leave raw. Carrier labels quote messages.
+const protectedMass = /^PROTECTED MASS — (\S{1,14}) tok in this context are outside every compress offer right now: hard (\S{1,14}) tok \((0|[1-9]\d{0,15}) msg\(s\), protection-bound — no numeric ref to cite\) \+ zone (\S{1,14}) tok \((0|[1-9]\d{0,15}) msg\(s\), held by the protected recent window; they leave the zone as the context moves on\)\./;
+const carrier = /^(?:user|assistant|system|tool(?::[\w.:-]+)?)(?: "(?:.{1,48}?|.{48}…)")? \((\S{1,14}) tok\)/;
+
+// shortTokenCount rounds to tenths up to 10K, then to whole thousands.
+function massBounds(label: string): [number, number] | undefined {
+  if (/^(?:0|[1-9]\d{0,2})$/.test(label)) return [Number(label), Number(label)];
+  if (!/^~[1-9](?:\.[1-9]|\d{1,11})?K$/.test(label)) return;
+  const center = Math.round(Number(label.slice(1, -1)) * 1000);
+  return [Math.max(1000, center - (center > 10000 ? 500 : 50)), center + (center >= 10000 ? 499 : 49)];
+}
+
+export function parseProtectedMass(section: string) {
+  const match = protectedMass.exec(section);
+  if (!match) return;
+  const [, total, hardTokens, hardCount, zoneTokens, zoneCount] = match;
+  const hard = Number(hardCount);
+  const zone = Number(zoneCount);
+  if (!Number.isSafeInteger(hard + zone)) return;
+  const combined = massBounds(total);
+  const fixed = massBounds(hardTokens);
+  const recent = massBounds(zoneTokens);
+  if (!combined || !fixed || !recent || combined[1] < 5000) return;
+  if ((hard === 0) !== (hardTokens === "0") || (zone === 0) !== (zoneTokens === "0")) return;
+  if (hard > fixed[1] || zone > recent[1] || fixed[0] + recent[0] > combined[1] || fixed[1] + recent[1] < combined[0]) return;
+  let rest = section.slice(match[0].length);
+  if (rest) {
+    let previous = Math.max(fixed[1], recent[1]);
+    let minimum = 0;
+    let maximum = 0;
+    const shown = Math.min(hard + zone, 3);
+    for (let i = 0; i < shown; i++) {
+      const separator = i === 0 ? " Top carriers: " : ", ";
+      if (!rest.startsWith(separator)) return;
+      const row = carrier.exec(rest.slice(separator.length));
+      if (!row) return;
+      const amount = massBounds(row[1]);
+      if (!amount || amount[0] === 0 || amount[0] > previous) return;
+      previous = amount[1];
+      minimum += amount[0];
+      maximum += amount[1];
+      rest = rest.slice(separator.length + row[0].length);
+    }
+    if (rest !== "." || minimum > combined[1] || (shown === hard + zone && maximum < combined[0])) return;
+  }
+  return { total, hard, zone };
+}
+
 export function parseStatusNotice(text: string): StatusNotice | undefined {
   if (!text.includes("[acp-status]")) return;
-  const strictBody = text.replace(/^(?:[ \t]*\r?\n)*(?:---[ \t]*\r?\n(?:[ \t]*\r?\n)*)?/, "").trimEnd();
+  let body = text.trimEnd();
+  const extra = /\r?\n\r?\n(PROTECTED MASS — [^\r\n]+)(?=\r?\n\[\/acp-status\]$)/.exec(body);
+  if (extra) {
+    if (!parseProtectedMass(extra[1])) return;
+    body = body.slice(0, extra.index) + "\n[/acp-status]";
+  }
+  const strictBody = body.replace(/^(?:[ \t]*\r?\n)*(?:---[ \t]*\r?\n(?:[ \t]*\r?\n)*)?/, "");
   const strictLines = strictBody.split(/\r?\n/);
   const strictStart = strictLines[0] === "📊 [ACP] acp_status result:" ? 1 : 0;
   if (
@@ -442,7 +497,7 @@ export function parseStatusNotice(text: string): StatusNotice | undefined {
     return parseRangesStatus(text, strictLines.slice(0, -1), strictStart + 1);
   }
 
-  const lines = text.trim().replace(/^---[ \t]*\r?\n/, "").trimStart().split(/\r?\n/);
+  const lines = body.replace(/^(?:[ \t]*\r?\n)*(?: {0,3}---[ \t]*\r?\n(?:[ \t]*\r?\n)*)? {0,3}/, "").split(/\r?\n/);
   let i = lines[0] === "📊 [ACP] acp_status result:" ? 1 : 0;
   if (lines[i++] !== "[acp-status]" || lines.pop() !== "[/acp-status]") return;
 

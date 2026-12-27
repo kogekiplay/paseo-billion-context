@@ -236,18 +236,34 @@ function mountClient(t: TestContext) {
     assert.equal(renderers.length, 0);
   });
   assert.equal(transformers.length, 1);
-  assert.equal(renderers.length, 6);
+  const requiredRenderers = [
+    ["compression-notice", 1],
+    ["status-notice", 1],
+    ["signature-notice", 1],
+    ["activity-notice", 1],
+    ["failure-notice", 1],
+    ["overview-notice", 1],
+    ["receipt-markdown", 1],
+    ["tool-receipt", 1],
+  ] as const;
+  const keys = renderers.map((entry) => `${entry.kind}@${entry.version}`);
+  assert.equal(new Set(keys).size, keys.length, `duplicate renderer registration: ${keys.join(", ")}`);
+  const allowedKeys = new Set(requiredRenderers.map(([kind, version]) => `${kind}@${version}`));
+  for (const key of keys) {
+    assert.equal(allowedKeys.has(key), true, `unexpected renderer registration: ${key}`);
+  }
   const findRenderer = (kind: string, version: number) => {
-    const match = renderers.find((entry) => entry.kind === kind && entry.version === version);
-    assert.ok(match, `missing renderer for ${kind}@${version}`);
-    return match;
+    const matches = renderers.filter((entry) => entry.kind === kind && entry.version === version);
+    assert.equal(matches.length, 1, `expected unique renderer for ${kind}@${version}, got ${matches.length}`);
+    return matches[0];
   };
-  findRenderer("compression-notice", 1);
-  findRenderer("status-notice", 1);
-  findRenderer("signature-notice", 1);
-  findRenderer("activity-notice", 1);
-  findRenderer("failure-notice", 1);
-  findRenderer("overview-notice", 1);
+  for (const [kind, version] of requiredRenderers) {
+    findRenderer(kind, version);
+  }
+  const markdownSchema = findRenderer("receipt-markdown", 1).schema;
+  assert.equal(markdownSchema.safeParse({ markdown: "x" }).success, true);
+  assert.equal(markdownSchema.safeParse({ markdown: "" }).success, false);
+  assert.equal(markdownSchema.safeParse({ markdown: "x", extra: true }).success, false);
   return { transformer: transformers[0], renderers, findRenderer, dispose };
 }
 
@@ -268,6 +284,35 @@ function collectText(tree: ReactTestRenderer): string {
   };
   walk(tree.toJSON());
   return parts.join("");
+}
+
+function assertLosslessSequence(
+  run: PluginTimelineTransformerContribution<"assistant_message">["transform"],
+  findRenderer: ReturnType<typeof mountClient>["findRenderer"],
+  text: string,
+  phase: "streaming" | "complete",
+  expectedKinds: readonly string[],
+  label = text.slice(0, 120),
+) {
+  const result = run({ item: { type: "assistant_message", text }, phase });
+  assert.ok(result, `expected sequence (${phase}): ${label}`);
+  assert.deepEqual(result.items.map((item) => item.kind), expectedKinds, `kinds (${phase}): ${label}`);
+  const parsed = result.items.map((item, index) => {
+    assert.equal(item.type, "plugin", `item[${index}].type (${phase}): ${label}`);
+    assert.equal(item.version, 1, `item[${index}].version (${phase}): ${label}`);
+    const data = findRenderer(item.kind, item.version).schema.parse(item.data) as Record<string, unknown>;
+    if (item.kind === "receipt-markdown") {
+      assert.deepEqual(Object.keys(data), ["markdown"], `item[${index}] markdown keys (${phase}): ${label}`);
+    }
+    return { kind: item.kind, data };
+  });
+  const reconstructed = parsed
+    .map(({ kind, data }) => kind === "receipt-markdown"
+      ? String(data.markdown)
+      : [data.leadingMarkdown, data.raw, data.trailingMarkdown].filter((part) => typeof part === "string").join(""))
+    .join("");
+  assert.equal(reconstructed, text, `lossless round-trip (${phase}): ${label}`);
+  return parsed;
 }
 
 async function renderPluginItem(
@@ -742,7 +787,7 @@ for (const phase of ["streaming", "complete"] as const) {
   }
 
   test(`unknown overview sections and ambiguous leading receipts stay ordinary Markdown (${phase})`, t => {
-    const { transformer } = mountClient(t);
+    const { transformer, findRenderer } = mountClient(t);
     const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
     for (const text of [
       zeroOverview.replace(pathsWarning, pathsWarning + "\n\nUNKNOWN WARNING"),
@@ -757,10 +802,22 @@ for (const phase of ["streaming", "complete"] as const) {
       "Inline " + firstReceipt.trim() + followingBody,
       firstReceipt.replace("Compressed", "Simulated") + followingBody,
       firstReceipt.slice(0, -4) + followingBody,
-      firstReceipt + "\n" + firstReceipt + followingBody,
-      firstReceipt + followingBody + syntheticReceipt + "\n",
       "Garden" + firstReceipt + "\nOrchard",
     ]) assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
+
+    const dupItems = assertLosslessSequence(
+      run, findRenderer, firstReceipt + "\n" + firstReceipt + followingBody, phase,
+      ["compression-notice", "compression-notice", "receipt-markdown"],
+      "duplicate leading receipt before body",
+    );
+    assert.deepEqual(dupItems[2].data, { markdown: followingBody });
+
+    const sandwiched = assertLosslessSequence(
+      run, findRenderer, firstReceipt + followingBody + syntheticReceipt + "\n", phase,
+      ["compression-notice", "receipt-markdown", "compression-notice"],
+      "receipt before and after body",
+    );
+    assert.deepEqual(sandwiched[1].data, { markdown: followingBody });
   });
 }
 
@@ -2550,7 +2607,7 @@ for (const phase of ["streaming", "complete"] as const) {
   }
 
   test(`unknown refs: malformed and mixed ${phase} messages pass through`, (t) => {
-    const { transformer } = mountClient(t);
+    const { transformer, findRenderer } = mountClient(t);
     const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
     for (const text of [
       unknownStart.slice(0, -1), unknownEnd.split(" Errors:")[0],
@@ -2565,10 +2622,17 @@ for (const phase of ["streaming", "complete"] as const) {
       unknownEnd.replace(staleCause, "unrecognized cause"),
       unknownOverview.replace(staleCause, "unrecognized cause"),
       unknownOverview.slice(0, -4), "Example\n" + unknownStart, unknownEnd + "\nReply",
-      unknownOverview + "\nReply", unknownStart + "\n" + unknownOverview,
+      unknownOverview + "\nReply",
     ]) {
       assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined);
     }
+    const pair = assertLosslessSequence(
+      run, findRenderer, unknownStart + "\n" + unknownOverview, phase,
+      ["failure-notice", "overview-notice"],
+      "unknownStart followed by unknownOverview",
+    );
+    assert.equal(pair[0].data.raw, unknownStart);
+    assert.equal(pair[1].data.raw, "\n" + unknownOverview);
   });
 }
 
@@ -2619,15 +2683,23 @@ for (const phase of ["streaming", "complete"] as const) {
     }
 
     test(`ambiguous single newline after receipt remains Markdown (${phase}, ${ending})`, t => {
-      const { transformer } = mountClient(t);
+      const { transformer, findRenderer } = mountClient(t);
       const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
       for (const title of [
         "**Garden trial complete!", "⚠ Error: trial failed",
-        gardenTitle + body + "Warning: incomplete", gardenTitle + body + raw + newline + gardenTitle,
+        gardenTitle + body + "Warning: incomplete",
       ]) {
         const text = raw + newline + title + body;
         assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, title);
       }
+      const repeated = raw + newline + gardenTitle + body + raw + newline + gardenTitle + body;
+      const items = assertLosslessSequence(
+        run, findRenderer, repeated, phase,
+        ["compression-notice", "receipt-markdown", "compression-notice", "receipt-markdown"],
+        `repeated garden receipt (${ending})`,
+      );
+      assert.deepEqual(items[1].data, { markdown: newline + gardenTitle + body + newline });
+      assert.deepEqual(items[3].data, { markdown: newline + gardenTitle + body });
     });
   }
 }
@@ -3061,17 +3133,125 @@ const codeReceiptSamples = [
 
 const progressZh = "温室里的第 3 批种子已经完成分组，A/B 两区的记录都已整理完毕。接下来我会核对剩余的 12 份样本，按照每组的发芽时间更新观察表，再把每天的温度和湿度变化整理成图表，方便大家查阅。";
 const progressEn = "We sorted 12 trays in zones A/B. The `mint` plot is ready for **round 3**.";
+const gardenListZh = [
+  "温室育苗进度已达到 100%，接下来分两组养护：", "",
+  "1. **薄荷苗床**", "   - 将 `mint-7` 移到 `east` 区。", "   - 标记 **`dew`**。", "",
+  "2. **鸢尾花圃**", "   - 在 `iris-8` 旁放置 `gauge`。", "",
+  "明早再检查一次土壤湿度。",
+].join("\n");
+const gardenListEn = [
+  "The nursery is at 100% germination. Follow these steps:", "",
+  "1. **Mint tray**", "    - Move `mint-7` to `east`.", "    - Mark **`dew`**.",
+  "2. **Iris bed**", "    - Set `gauge` beside `iris-8`.", "",
+  "Check soil moisture tomorrow morning.",
+].join("\n");
+const nurseryFiles = ["mint", "lily", "dill", "rose", "basil", "sage"].map(name => name + ".json");
+const nurseryHashes = nurseryFiles.map((_, i) => ("abcdef".charAt(i) + i + "ea").repeat(16));
+const nurseryEntries = nurseryFiles.map((file, i) =>
+  `\`${file}\`：\`${nurseryHashes[i]}\`（${i % 2 ? (i + 3) + " KiB" : "\`pot-" + i + "\`"}）`,
+);
+
+for (const phase of ["streaming", "complete"] as const) {
+  for (const nl of ["\n", "\r\n"]) {
+    const suffix = `${phase}, ${nl === "\n" ? "LF" : "CRLF"}`;
+    const raw = nl.repeat(3) + "📦 [ACP] Compressed m87342–m87394 → 1 block(s), ~18427 tokens saved.] folded at 2038-06-18 09:27:45";
+    const intro = "Sprout 8 已完成 `meadow` 苗床记录：";
+    const closing = "明早再检查 `rain`、`sun` 和 `soil`。";
+    const list = nurseryEntries.map(entry => "- " + entry).join(nl);
+    const trailing = nl + [intro, list, closing].join(nl + nl);
+
+    test(`unordered nursery records stay intact outside the receipt (${suffix})`, async t => {
+      const { transformer, findRenderer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      for (const marker of ["-", "*", "+"]) {
+        for (const body of [
+          trailing.replaceAll(nl + "- ", nl + marker + " "),
+          nl + "Sprout 8 has two beds:" + nl + nl + marker + " Mint" + nl + marker + " Dill",
+        ]) {
+          const text = raw + body;
+          const result = run({ item: { type: "assistant_message", text }, phase });
+          assert.ok(result);
+          assert.equal(result.items.length, 1);
+          const [item] = result.items;
+          assert.equal(item.type, "plugin");
+          assert.equal(item.kind, "compression-notice");
+          assert.equal(item.version, 1);
+          const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+          assert.deepEqual(data, {
+            raw, trailingMarkdown: body, ranges: ["m87342–m87394"], blocks: 1, tokens: 18427,
+            foldedAt: "2038-06-18 09:27:45", mediaCounts: [], hasOtherWarnings: false,
+          });
+          assert.equal(data.raw + data.trailingMarkdown, text);
+          if (body !== trailing) continue;
+          for (const locale of ["zh-CN", "en"]) {
+            for (const compact of [true, false]) {
+              for (const light of [false, true]) {
+                const view = await renderPluginItem(t, item.kind, item.version, data, locale, { compact, light, findRenderer });
+                for (const [expanded, original, press] of [
+                  [false, false, null], [true, false, 0], [true, true, 1], [true, false, 1], [false, false, 0],
+                ] as const) {
+                  if (press !== null) await view.pressButton(press);
+                  const [header, toggle] = view.buttons();
+                  assert.equal(view.buttons().length, expanded ? 2 : 1);
+                  assert.equal(header.props["aria-expanded"], expanded);
+                  assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+                  const markdown = view.tree.root.findAll(n => String(n.type) === "SdkMarkdown");
+                  assert.deepEqual(markdown.map(n => n.props.children), [body]);
+                  assert.equal(header.parent!.findAll(n => String(n.type) === "SdkMarkdown").length, 0);
+                  const visible = view.text();
+                  assert.ok(visible.endsWith(body));
+                  for (const token of [body, intro, closing, ...nurseryFiles, ...nurseryHashes]) {
+                    assert.equal(visible.split(token).length - 1, 1);
+                  }
+                  assert.equal(visible.split(raw.trim()).length - 1, Number(original));
+                }
+              }
+            }
+          }
+        }
+      }
+    });
+
+    test(`ambiguous and unfinished nursery lists stay native (${suffix})`, t => {
+      const { transformer, findRenderer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const text = raw + trailing;
+      for (const bad of [
+        raw.slice(0, -1) + trailing, raw + nl + intro + nl + nl + "- Mint",
+        "Example:" + text, text.replace(intro, "回执示例："), text.replace(intro, "Diagnostic:"),
+        text.replace("] folded", " Unknown detail.] folded"), text.replace("] folded", " " + MEDIA_WARNING(1) + "] folded"),
+        text.replace("- ", "1. "), text.replace("- `lily.json`", "2. Mint"), text.replace("- ", "* "),
+        text.replace("`meadow`", "`meadow"), text.replace("`soil`", "`soil"), text.replace("`dill.json`", "`dill.json"),
+        text.slice(0, text.indexOf(nurseryHashes[3]!) + 11), text.slice(0, text.indexOf("`sage.json`")),
+        text + nl + "Warnings: frost", text + nl + "⚠ pending", text + nl + "[acp-status]",
+      ]) assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad);
+
+      const items = assertLosslessSequence(
+        run, findRenderer, text + raw, phase,
+        ["compression-notice", "receipt-markdown", "compression-notice"],
+        `nursery list between receipts (${suffix})`,
+      );
+      assert.deepEqual(items[1].data, { markdown: trailing + nl.repeat(3) });
+      assert.equal(items[0].data.raw, raw);
+      assert.equal(items[2].data.raw, raw.trimStart());
+    });
+  }
+}
+
 const progressSamples = [
+  ["ordered-zh", gardenListZh, 3],
+  ["ordered-en", gardenListEn, 3],
   ["progress-zh", progressZh, 3],
   ["progress-en", progressEn, 3],
   ["progress-digit", "12 trays are ready for the next round!", 0],
   ["progress-single", "两组数据都已保存，下一步核对结果。", 1],
 ] as const;
 
-for (const [sampleName, body, leading] of [...codeReceiptSamples, ...progressSamples]) {
+for (const [sampleName, sampleBody, leading] of [...codeReceiptSamples, ...progressSamples]) {
   for (const phase of ["streaming", "complete"] as const) {
     for (const newline of ["\n", "\r\n"]) {
       const ending = newline === "\n" ? "LF" : "CRLF";
+      const body = sampleBody.replaceAll("\n", newline);
       const trailing = newline + body;
       const raw = leading === undefined ? codeReceiptRaw : newline.repeat(leading) + codeReceiptRaw.trimStart();
       const text = raw + trailing;
@@ -3146,7 +3326,7 @@ for (const phase of ["streaming", "complete"] as const) {
   for (const newline of ["\n", "\r\n"]) {
     const ending = newline === "\n" ? "LF" : "CRLF";
     test(`malformed or truncated inline-code prose and receipts pass through (${phase}, ${ending})`, t => {
-      const { transformer } = mountClient(t);
+      const { transformer, findRenderer } = mountClient(t);
       const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
       const body = codeReceiptSamples[0][1];
       for (const bad of [
@@ -3179,10 +3359,16 @@ for (const phase of ["streaming", "complete"] as const) {
         codeReceiptRaw.replace("] folded at", "; " + MEDIA_WARNING(1) + "] folded at") + newline + body,
         codeReceiptRaw.replace("] folded at", "; Custom synthetic warning.] folded at") + newline + body,
         "Inline " + codeReceiptRaw.trim() + newline + body,
-        codeReceiptRaw + "\n" + codeReceiptRaw + newline + body,
       ]) {
         assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad);
       }
+      const repeated = codeReceiptRaw + "\n" + codeReceiptRaw + newline + body;
+      const items = assertLosslessSequence(
+        run, findRenderer, repeated, phase,
+        ["compression-notice", "compression-notice", "receipt-markdown"],
+        `duplicate inline-code receipt (${ending})`,
+      );
+      assert.deepEqual(items[2].data, { markdown: newline + body });
     });
   }
 }
@@ -3238,7 +3424,7 @@ test("adjacent Markdown wrap container is web-only and preserves exact text", as
 for (const phase of ["streaming", "complete"] as const) {
   for (const nl of ["\n", "\r\n"]) {
     test(`ordinary progress rejects fragments and diagnostics (${phase}, ${nl === "\n" ? "LF" : "CRLF"})`, t => {
-      const { transformer } = mountClient(t);
+      const { transformer, findRenderer } = mountClient(t);
       const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
       const line = codeReceiptRaw.trimStart();
       const raw = nl.repeat(3) + line;
@@ -3249,9 +3435,7 @@ for (const phase of ["streaming", "complete"] as const) {
           "Warning: skipped range.", "警告：记录未保存。", "The task failed.",
           "System Error: busy.", overloadedHead, "code: serverOverloaded.",
           progressEn + nl + "Warning: skipped range.", progressZh + nl + "[acp-status]",
-          progressZh + nl + line + nl + progressEn,
         ].map(body => raw + nl + body),
-        "Intro." + raw + nl + progressZh,
         "> " + line + nl + progressZh,
         "Inline " + line + nl + progressEn,
         raw.slice(0, -1) + nl + progressZh,
@@ -3259,6 +3443,50 @@ for (const phase of ["streaming", "complete"] as const) {
       ]) {
         assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
       }
+
+      const interleaved = assertLosslessSequence(
+        run, findRenderer, raw + nl + progressZh + nl + line + nl + progressEn, phase,
+        ["compression-notice", "receipt-markdown", "compression-notice", "receipt-markdown"],
+        "progressZh + receipt + progressEn",
+      );
+      assert.deepEqual(interleaved[1].data, { markdown: nl + progressZh + nl });
+      assert.deepEqual(interleaved[3].data, { markdown: nl + progressEn });
+
+      const led = assertLosslessSequence(
+        run, findRenderer, "Intro." + raw + nl + progressZh, phase,
+        ["receipt-markdown", "compression-notice", "receipt-markdown"],
+        "Intro. + receipt + progressZh",
+      );
+      assert.deepEqual(led[0].data, { markdown: "Intro." + nl.repeat(3) });
+      assert.deepEqual(led[2].data, { markdown: nl + progressZh });
+    });
+
+    test(`numbered replies wait for a clean receipt and complete list markup (${phase}, ${nl === "\n" ? "LF" : "CRLF"})`, t => {
+      const { transformer, findRenderer } = mountClient(t);
+      const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+      const raw = nl.repeat(3) + codeReceiptRaw.trimStart();
+      const trailing = nl + gardenListZh.replaceAll("\n", nl);
+      for (const text of [
+        raw.slice(0, -1) + trailing, raw.replace(codeReceiptStamp, "2035-02-29 11:24:09") + trailing,
+        raw.replace("] folded", " " + MEDIA_WARNING(1) + "] folded") + trailing,
+        raw.replace("] folded", " Unknown detail.] folded") + trailing,
+        "Example:" + raw + trailing, "> " + raw.trim() + trailing,
+        raw + trailing.split(nl + nl)[0], raw + trailing.replace("1. ", "1."),
+        raw + trailing.slice(0, trailing.indexOf("2. ") + 2),
+        raw + trailing.replace("**薄荷苗床**", "**[UNKNOWN]** pending"),
+        raw + trailing.replace("100%", "回执示例"), raw + trailing.replace("100%", "Diagnostic"),
+        raw + trailing.replace("**`dew`**", "**`dew`"), raw + trailing.replace("`mint-7`", "`mint-7"),
+        raw + trailing.replace("   - 标记", "    标记"), raw + trailing + nl + "    - More",
+        raw + trailing + nl + "⚠ pending", raw + trailing + nl + "[acp-status]",
+        raw + trailing + nl + "Warnings: partial", raw + trailing + nl + "[System Error] Busy.",
+      ]) assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, text);
+
+      const items = assertLosslessSequence(
+        run, findRenderer, raw + trailing + raw, phase,
+        ["compression-notice", "receipt-markdown", "compression-notice"],
+        "numbered list between duplicate receipts",
+      );
+      assert.deepEqual(items[1].data, { markdown: trailing + nl.repeat(3) });
     });
   }
 }
@@ -3554,7 +3782,7 @@ for (const sample of protectedHeadingSamples) {
     for (const newline of ["\n", "\r\n"]) {
       const ending = newline === "\n" ? "LF" : "CRLF";
       test(`protected anchor receipt rejects truncated, pseudo-heading and diagnostic counterexamples (${sample.name}, ${phase}, ${ending})`, (t) => {
-        const { transformer } = mountClient(t);
+        const { transformer, findRenderer } = mountClient(t);
         const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
         const receiptLine = buildProtectedHeadingReceipt(sample);
         const raw = newline.repeat(sample.leadingBlankLines) + receiptLine;
@@ -3571,8 +3799,6 @@ for (const sample of protectedHeadingSamples) {
           newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { foldedAt: "2036-02-30 09:42:17" }) + trailing,
           newline.repeat(sample.leadingBlankLines) + buildProtectedHeadingReceipt(sample, { quote: "x".repeat(41) }) + trailing,
           `Inline ${receiptLine}${trailing}`,
-          `Intro paragraph.${newline}${newline}${receiptLine}${trailing}`,
-          `${raw}${trailing}${newline}${secondReceipt}`,
           `${raw}\r${body}`,
           ...sample.pseudoHeadings.map((h) => `${raw}${newline}${h}${newline}${newline}${rest}${newline}`),
           `${raw}${newline}\`\`\`md${newline}${sample.heading}${newline}\`\`\`${newline}`,
@@ -3581,7 +3807,2452 @@ for (const sample of protectedHeadingSamples) {
         ]) {
           assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, bad.slice(0, 140));
         }
+
+        const withIntro = assertLosslessSequence(
+          run, findRenderer, `Intro paragraph.${newline}${newline}${receiptLine}${trailing}`, phase,
+          ["receipt-markdown", "compression-notice", "receipt-markdown"],
+          `intro before protected receipt (${sample.name}, ${ending})`,
+        );
+        assert.deepEqual(withIntro[0].data, { markdown: `Intro paragraph.${newline}${newline}` });
+        assert.deepEqual(withIntro[2].data, { markdown: trailing });
+        assert.equal(String(withIntro[2].data.markdown).includes(sample.quote), false);
+
+        const withTail = assertLosslessSequence(
+          run, findRenderer, `${raw}${trailing}${newline}${secondReceipt}`, phase,
+          ["compression-notice", "receipt-markdown", "compression-notice"],
+          `protected receipt + body + second receipt (${sample.name}, ${ending})`,
+        );
+        assert.deepEqual(withTail[1].data, { markdown: trailing + newline });
+        assert.equal(String(withTail[1].data.markdown).includes(sample.quote), false);
       });
     }
   }
 }
+
+function mixedHeadingSample(lang: "grove" | "orchard", eol: "LF" | "CRLF") {
+  const nl=eol==="LF"?"\n":"\r\n", en=lang==="orchard";
+  const intro=en?"The `cedar` survey is ready (including `pond`):":"林场已完成 `cedar` 调查（含 `pond`）：";
+  const headings=en?["Field guides","Planting schedule"]:["现场手册","栽种安排"];
+  const lines=en?[
+    "- Read [Map](docs/map.md) and [Notes](docs/notes.md) in `plans/north.json`.",
+    "- Save [Log](docs/log.md) beside `plans/south.json`.",
+    "1. **Sort `acorn`** by size.",
+    "   - Match `tray-*` with `sieve`.",
+    "2. **Water `willow`** at dusk.",
+    "   - Use `hose` for `row-*`."
+  ]:[
+    "- 参阅 [地图](docs/map.md) 和 [笔记](docs/notes.md)，核对 `plans/north.json`。",
+    "- 归档 [日志](docs/log.md)，更新 `plans/south.json`。",
+    "1. **筛选 `acorn`** 并分级。",
+    "   - 用 `sieve` 核对 `tray-*`。",
+    "2. **浇灌 `willow`** 并记录。",
+    "   - 将 `hose` 接到 `row-*`。"
+  ];
+  const closing=en?"Archive the final `ledger` tonight.":"今晚归档最终的 `ledger`。";
+  const body=[intro,"","### "+headings[0],...lines.slice(0,2),"","### "+headings[1],...lines.slice(2),"",closing].join(nl);
+  const s={intro,headings,lines,closing,ranges:["m84301–m84326","m84333–m84391"],blocks:2,tokens:21875,foldedAt:"2035-04-18 14:10:35",
+    codes:[...body.matchAll(/`([^`]+)`/g)].map(m=>m[1])};
+  const header="📦 [ACP] Compressed "+s.ranges.join(", ")+" → 2 block(s), ~21875 tokens saved.";
+  const receiptLine=header+"] folded at "+s.foldedAt;
+  const raw=nl+receiptLine,trailing=nl+body,input=raw+trailing;
+  const negatives=[
+    raw.slice(0,-1)+trailing,header+trailing,"Example:"+input,"> "+receiptLine+trailing,
+    input.replace("] folded"," Unexpected warning.] folded"),input.replace(intro,"回执示例："),
+    input.replace(intro,"Diagnostic:"),input.replace(intro,"Example:"),
+    raw+nl+intro, input.slice(0,input.indexOf(lines[0])),input.slice(0,input.indexOf(lines[2])),
+    input.replace("### ","###"),input.replace("### "+headings[1],"####### Invalid"),
+    input.replace("### "+headings[0],"### "),input.replace("`pond`","`pond"),
+    input.replace("acorn`**","acorn`"),input.replace("](docs/log.md)","](docs/log.md"),
+    input.replace("`ledger`","`ledger"),input.replace("`row-*`","`row-*"),
+    ...["⚠ pending","[WARN] pause","[acp-status]","📦 [ACP] Compre","```js"].map(x=>input+nl+x)
+  ];
+  return { s, raw, receiptLine, trailing, input, negatives };
+}
+
+for (const lang of ["grove", "orchard"] as const) {
+  for (const eol of ["LF", "CRLF"] as const) {
+    for (const phase of ["streaming", "complete"] as const) {
+      const sample = mixedHeadingSample(lang, eol);
+      test(`mixed heading receipt preserves Markdown outside the card (${lang}, ${eol}, ${phase})`, async (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const { input, raw, trailing, receiptLine, s } = sample;
+        const result = run({ item: { type: "assistant_message", text: input }, phase });
+        assert.ok(result);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.ok(item?.type === "plugin" && item.kind === "compression-notice" && item.version === 1);
+        const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+        assert.deepEqual(data, {
+          raw, trailingMarkdown: trailing, ranges: s.ranges, blocks: 2, tokens: s.tokens,
+          foldedAt: s.foldedAt, mediaCounts: [], hasOtherWarnings: false,
+        });
+        assert.equal(data.raw + data.trailingMarkdown, input);
+        const view = await renderPluginItem(t, item.kind, item.version, data, lang === "grove" ? "zh-CN" : "en", {
+          compact: phase === "streaming", light: eol === "LF", findRenderer,
+        });
+        for (const [button, expanded, original] of [
+          [null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false],
+        ] as const) {
+          if (button !== null) await view.pressButton(button);
+          const [header] = view.buttons();
+          assert.equal(header.props["aria-expanded"], expanded);
+          const markdown = (node: ReactTestInstance) => String(node.type) === "SdkMarkdown";
+          assert.deepEqual(view.tree.root.findAll(markdown).map((n) => n.props.children), [trailing]);
+          assert.equal(header.parent!.findAll(markdown).length, 0);
+          const rendered = view.text();
+          assert.ok(rendered.endsWith(trailing));
+          assert.equal(rendered.split(receiptLine).length - 1, Number(original));
+          for (const part of [s.intro, ...s.headings, ...s.lines, ...s.codes, s.closing]) {
+            assert.equal(rendered.split(part).length - 1, 1, part);
+          }
+        }
+      });
+
+      test(`mixed heading receipt rejects ambiguous or incomplete Markdown (${lang}, ${eol}, ${phase})`, (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        for (const [i, text] of sample.negatives.entries()) {
+          assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `negative ${i}`);
+        }
+        const nl = eol === "LF" ? "\n" : "\r\n";
+        const items = assertLosslessSequence(
+          run, findRenderer, sample.input + nl + sample.receiptLine, phase,
+          ["compression-notice", "receipt-markdown", "compression-notice"],
+          `mixed heading with trailing receipt (${lang}, ${eol})`,
+        );
+        assert.deepEqual(items[1].data, { markdown: sample.trailing + nl });
+      });
+    }
+  }
+}
+
+function nestedListSample(lang: "canopy" | "conservatory", eol: "LF" | "CRLF") {
+  const nl = eol === "LF" ? "\n" : "\r\n";
+  const en = lang === "conservatory";
+  const intro = en
+    ? "Completed the **spring pruning** pass for `fern-box` and `moss-bed`:"
+    : "已完成 `fern-box` 与 `moss-bed` 的 **春季整枝** 核查，整理结果如下：";
+  const longPath1 = "plots/north-seed-bed/watering/schedule-spring.json";
+  const longPath2 = en
+    ? "greenhouse/wing_alpha/bench_clover/section_jasmine/cycle_spring/records/daily_moisture_snapshot_20390621.json"
+    : "greenhouse/wing_alpha/bench_clover/section_jasmine/cycle_spring/records/daily_moisture_snapshot_20390512.json";
+  const longPath3 = "greenhouse/catalog/labels/unbroken_botanical_index_abcdefghijklmnopqrstuvwxyz0123456789/index.json";
+  const linkLabel = en ? "Care notes" : "养护记录";
+  const linkHref = "docs/nursery-care.md";
+  const item1Lines = en
+    ? [
+      "1. **Trim `fern-box` edges**",
+      "   - Move `fern-a` onto the airy rack.",
+      "   - Log spacing for `tray-01`.",
+    ]
+    : [
+      "1. **修剪 `fern-box` 边沿**",
+      "   - 将 `fern-a` 移入通风架。",
+      "   - 记录 `tray-01` 的浇水间距。",
+    ];
+  const item2Children = en
+    ? [
+      "   - Check watering duration for the south shelf and add tags.",
+      `   - Update the entries in [${linkLabel}](${linkHref}):`,
+    ]
+    : [
+      "   - 核对南侧苗架的灌溉时长并补齐标牌。",
+      `   - 更新 [${linkLabel}](${linkHref}) 中的明细：`,
+    ];
+  const item2Grand = en
+    ? [
+      `     - **North trough**: inspect moisture in \`${longPath1}\`.`,
+      "     - **South tray**: align readings for `tray-04` and `probe-b`.",
+      `     - **Long path check**: save \`${longPath2}\`.`,
+      "     - **Potting batch**: top up mix for `basil-12` and `thyme-08`.",
+      `     - **Label index**: export \`${longPath3}\`.`,
+      "     - **Vent log**: adjust open hours for `vents/east-row`.",
+      "     - **Spare trays**: count empty slots on `shelf-03`.",
+    ]
+    : [
+      `     - **北侧苗槽**：检查 \`${longPath1}\` 湿度。`,
+      "     - **南侧育苗盘**：校准 `tray-04` 与 `probe-b` 的读数。",
+      `     - **长路径核验**：归档 \`${longPath2}\`。`,
+      "     - **换盆批次**：为 `basil-12` 和 `thyme-08` 补充基质。",
+      `     - **标签索引**：导出 \`${longPath3}\`。`,
+      "     - **通风记录**：更新 `vents/east-row` 的开启时段。",
+      "     - **周转托盘**：清点 `shelf-03` 的空槽编号。",
+    ];
+  const item3Head = en ? "3. **Next care steps**" : "3. **后续养护安排**";
+  const item3Child1 = en
+    ? "   - Prepare this week's potting checklist for the morning shift:"
+    : "   - 整理本周分苗清单并同步给早班：";
+  const item3Grand = en
+    ? [
+      "     - **Morning mist**: confirm even spray from `mist-01`.",
+      "     - **Shade cloth**: open the half curtain on `shade-02`.",
+      "     - **Mix stock**: check reserve for `soil/peat-mix`.",
+      "     - **Gutter flush**: clear flow along `drain/west-gutter`.",
+    ]
+    : [
+      "     - **早间巡检**：确认 `mist-01` 喷头覆盖均匀。",
+      "     - **遮阳调节**：在 `shade-02` 开启半幅帘幕。",
+      "     - **基质补货**：核对 `soil/peat-mix` 余量。",
+      "     - **排水槽清理**：检查 `drain/west-gutter` 流通情况。",
+    ];
+  const item3Child2 = en
+    ? "   - Move the **new seedlings** to `bed-09` once sprouts appear."
+    : "   - 待 **新一批种子** 露芽后再统一移栽至 `bed-09`。";
+  const closing = en
+    ? "Once these steps finish, keep the **evening check** schedule unchanged."
+    : "全部步骤完成后，请保持 **晚间巡检** 频率不变。";
+  const item2Lines = [en ? "2. **Greenhouse archive**" : "2. **温室分区归档**", ...item2Children, ...item2Grand];
+  const item3Lines = [item3Head, item3Child1, ...item3Grand, item3Child2];
+  const body = [intro, "", ...item1Lines, "", ...item2Lines, "", ...item3Lines, "", closing].join(nl);
+  const s = en
+    ? { ranges: ["m86211–m86248", "m86259–m86297"], tokens: 28390, foldedAt: "2039-06-21 15:42:18" }
+    : { ranges: ["m86104–m86142", "m86151–m86189"], tokens: 27460, foldedAt: "2039-05-12 08:19:43" };
+  const allLines = [intro, ...item1Lines, ...item2Lines, ...item3Lines, closing];
+  const codes = [...body.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+  const header = `📦 [ACP] Compressed ${s.ranges.join(", ")} → 2 block(s), ~${s.tokens} tokens saved.`;
+  const stamp = `] folded at ${s.foldedAt}`;
+  const receiptLine = header + stamp;
+  const raw = nl + receiptLine;
+  const trailing = nl + body;
+  const input = raw + trailing;
+  const protection = " Excluded 1 protected message(s) m86120 from compression range (recent/last-user zone) — "
+    + "they stay visible outside the new block; do not target them in another compress call.";
+  const negatives = [
+    raw.slice(0, -1) + trailing,
+    header + trailing,
+    header + stamp + stamp + trailing,
+    raw.replace(s.foldedAt, "2039-02-29 08:19:43") + trailing,
+    raw.replace(s.foldedAt, "2039-05-12 24:00:00") + trailing,
+    header + protection + stamp + trailing,
+    header + " Unknown detail." + stamp + trailing,
+    "Example:" + raw + trailing,
+    "    " + receiptLine + trailing,
+    "> " + receiptLine + trailing,
+    raw + "\r" + body,
+    input.replace(intro, "回执示例："),
+    input.replace(intro, "Example:"),
+    input.replace(intro, "Diagnostic:"),
+    raw + nl + intro,
+    raw + nl + intro + nl + nl + "- Mint",
+    raw + nl + intro + nl + nl + "1.",
+    raw + nl + intro + nl + nl + "        plant()",
+    raw + nl + intro + nl + nl + "     - Mint",
+    raw + nl + intro + nl + nl + "        - orphan",
+    input.replace("1. ", "1."),
+    input.replace("1. ", "    1. "),
+    input.replace("1. ", "- "),
+    input.replace(item2Children[0], "        plant()"),
+    input.replace(item2Grand[0], "        plant()"),
+    input.replace(item2Grand[1], "\t- orphan"),
+    input.replace(item2Grand[2], "     -"),
+    input.slice(0, input.indexOf(item2Lines[0]) + 2),
+    input.slice(0, input.indexOf(item2Grand[3]) + 10),
+    input.slice(0, -1),
+    input.replace("`fern-box`", "`fern-box"),
+    input.replace("`moss-bed`", "`moss-bed"),
+    input.replace(item1Lines[0], item1Lines[0].slice(0, -2)),
+    input.replace(`](${linkHref})`, `](${linkHref}`),
+    input.replace("1. ", "1. **[UNKNOWN]** "),
+    input.replace(item2Grand[0], "     - Warning: " + item2Grand[0].slice(7)),
+    input.replace(item3Grand[0], "     - 警告：" + item3Grand[0].slice(7)),
+    ...[
+      "⚠ pending",
+      "告警：中断",
+      "[WARN] busy",
+      "Unknown diagnostic.",
+      "[System Error] busy.",
+      "[acp-status]",
+      "📦 [ACP] Compre",
+      "        plant()",
+      "   - More",
+      "```js",
+    ].map((x) => input + nl + x),
+  ];
+  const threeSpaceControl = input.replaceAll(`${nl}     - `, `${nl}   - `);
+  return { s, raw, receiptLine, trailing, input, allLines, codes, negatives, threeSpaceControl };
+}
+
+for (const lang of ["canopy", "conservatory"] as const) {
+  for (const eol of ["LF", "CRLF"] as const) {
+    for (const phase of ["streaming", "complete"] as const) {
+      const sample = nestedListSample(lang, eol);
+      test(`nested 5-space list receipt preserves Markdown outside the card (${lang}, ${eol}, ${phase})`, async (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const { input, raw, trailing, receiptLine, s, allLines, codes, threeSpaceControl } = sample;
+        assert.ok(run({ item: { type: "assistant_message", text: threeSpaceControl }, phase }));
+        const result = run({ item: { type: "assistant_message", text: input }, phase });
+        assert.ok(result, `expected compression-notice for ${lang} (${eol}, ${phase})`);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.ok(item?.type === "plugin" && item.kind === "compression-notice" && item.version === 1);
+        const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+        assert.deepEqual(data, {
+          raw, trailingMarkdown: trailing, ranges: s.ranges, blocks: 2, tokens: s.tokens,
+          foldedAt: s.foldedAt, mediaCounts: [], hasOtherWarnings: false,
+        });
+        assert.equal(data.raw + data.trailingMarkdown, input);
+        for (const locale of ["zh-CN", "en"]) {
+          const en = locale === "en";
+          const summary = en
+            ? `Compressed 2 blocks · ~${s.tokens.toLocaleString(locale)} tokens saved`
+            : `已压缩 2 块 · 约省 ${s.tokens.toLocaleString(locale)} 个 token`;
+          for (const compact of [true, false]) {
+            for (const light of [false, true]) {
+              const view = await renderPluginItem(t, item.kind, item.version, data, locale, {
+                compact, light, findRenderer,
+              });
+              for (const [button, expanded, original] of [
+                [null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false],
+              ] as const) {
+                if (button !== null) await view.pressButton(button);
+                const [header, toggle] = view.buttons();
+                assert.equal(view.buttons().length, expanded ? 2 : 1);
+                assert.equal(header.props["aria-expanded"], expanded);
+                assert.equal(header.props.accessibilityLabel, summary);
+                assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+                const markdown = (node: ReactTestInstance) => String(node.type) === "SdkMarkdown";
+                const markdownNodes = view.tree.root.findAll(markdown);
+                assert.deepEqual(markdownNodes.map((n) => n.props.children), [trailing]);
+                assert.equal(header.parent!.findAll(markdown).length, 0);
+                const wrapViews = view.tree.root.findAll(
+                  (n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere",
+                );
+                assert.equal(wrapViews.length, 1);
+                assert.equal(markdownNodes[0].parent, wrapViews[0]);
+                const rendered = view.text();
+                assert.ok(rendered.startsWith(summary));
+                assert.ok(rendered.endsWith(trailing));
+                assert.equal(rendered.split(receiptLine).length - 1, Number(original));
+                for (const part of [...s.ranges, s.foldedAt]) {
+                  assert.equal(rendered.split(part).length - 1, Number(expanded) + Number(original));
+                }
+                for (const line of allLines) {
+                  assert.equal(rendered.split(line).length - 1, 1, line);
+                }
+                for (const code of new Set(codes)) {
+                  const expectedCount = trailing.split(code).length - 1;
+                  assert.equal(rendered.split(code).length - 1, expectedCount, code);
+                }
+                if (original) {
+                  assert.equal(
+                    view.tree.root.findAll(
+                      (n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === receiptLine,
+                    ).length,
+                    1,
+                  );
+                }
+              }
+            }
+          }
+        }
+      });
+
+      test(`nested 5-space list receipt rejects ambiguous, unparented or incomplete Markdown (${lang}, ${eol}, ${phase})`, (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        for (const [i, text] of sample.negatives.entries()) {
+          assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `negative ${i}`);
+        }
+        const nl = eol === "LF" ? "\n" : "\r\n";
+        const withIntro = assertLosslessSequence(
+          run, findRenderer, "Intro." + sample.raw + sample.trailing, phase,
+          ["receipt-markdown", "compression-notice", "receipt-markdown"],
+          `nested 5-space list with intro (${lang}, ${eol})`,
+        );
+        assert.deepEqual(withIntro[0].data, { markdown: "Intro." + nl });
+        assert.deepEqual(withIntro[2].data, { markdown: sample.trailing });
+        const withTail = assertLosslessSequence(
+          run, findRenderer, sample.input + nl + sample.receiptLine, phase,
+          ["compression-notice", "receipt-markdown", "compression-notice"],
+          `nested 5-space list with trailing receipt (${lang}, ${eol})`,
+        );
+        assert.deepEqual(withTail[1].data, { markdown: sample.trailing + nl });
+      });
+    }
+  }
+}
+
+const SAMPLE_ACTIVITY_SEARCH_EMPTY =
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search.\n";
+const SEARCH_EMPTY_MARKER = "No compressed blocks exist yet — nothing to search.";
+const SEARCH_EMPTY_LINE = `🔍 [ACP] ${SEARCH_EMPTY_MARKER}`;
+const SEARCH_EMPTY_VARIANTS = [
+  ["reported", SAMPLE_ACTIVITY_SEARCH_EMPTY],
+  ["bare", SEARCH_EMPTY_LINE],
+  ["crlf", `\r\n${SEARCH_EMPTY_LINE}\r\n`],
+  ["sep-lf", `\n\n---\n\n\n${SEARCH_EMPTY_LINE}\n`],
+  ["sep-crlf", `\r\n\r\n---\r\n\r\n\r\n${SEARCH_EMPTY_LINE}\r\n`],
+  ["single-sep-lf", `---\n${SEARCH_EMPTY_LINE}\n`],
+  ["single-sep-crlf", `---\r\n${SEARCH_EMPTY_LINE}\r\n`],
+  ["blank-ws-lf", `  \n\t\n---\n  \n${SEARCH_EMPTY_LINE}\n`],
+  ["blank-ws-crlf", `  \r\n\t\r\n---\r\n  \r\n${SEARCH_EMPTY_LINE}\r\n`],
+] as const;
+
+const SEARCH_EMPTY_NEGATIVES = [
+  // Quotes
+  `> ${SEARCH_EMPTY_LINE}\n`,
+  `> \n> ${SEARCH_EMPTY_LINE}\n`,
+  `“${SEARCH_EMPTY_LINE}”`,
+  `"${SEARCH_EMPTY_LINE}"`,
+  // Code
+  `\`${SEARCH_EMPTY_LINE}\``,
+  `\`\`\`text\n${SEARCH_EMPTY_LINE}\n\`\`\`\n`,
+  `~~~\n${SEARCH_EMPTY_LINE}\n~~~\n`,
+  `    ${SEARCH_EMPTY_LINE}\n`,
+  `\t${SEARCH_EMPTY_LINE}\n`,
+  `  ${SEARCH_EMPTY_LINE}\n`,
+  // Errors
+  `\n❌ [ACP] ${SEARCH_EMPTY_MARKER}\n`,
+  `\n⚠ [ACP] ${SEARCH_EMPTY_MARKER}\n`,
+  `ERROR: ${SEARCH_EMPTY_LINE}\n`,
+  `\n🔍 [ACP] search_context FAILED: ${SEARCH_EMPTY_MARKER}\n`,
+  `\n🔍 [ACP] Error: ${SEARCH_EMPTY_MARKER}\n`,
+  // Mixed body text
+  `Prefix text\n${SAMPLE_ACTIVITY_SEARCH_EMPTY}`,
+  `${SAMPLE_ACTIVITY_SEARCH_EMPTY}Extra trailing reply`,
+  `Prefix text ${SEARCH_EMPTY_LINE}`,
+  `---\n---\n${SEARCH_EMPTY_LINE}\n`,
+  `---\n\n---\n\n${SEARCH_EMPTY_LINE}\n`,
+  `---\n${SEARCH_EMPTY_LINE}\nExtra line\n`,
+  `Here is the output:\n\n${SEARCH_EMPTY_LINE}\n`,
+  `\r${SEARCH_EMPTY_LINE}\r`,
+  // Truncated
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to",
+  "\n🔍 [ACP] No compressed blocks exist yet —",
+  "\n🔍 [ACP] No compressed blocks exist yet",
+  "\n🔍 [ACP] No compressed blocks",
+  "\n🔍 [ACP]",
+  "\n---\n\n",
+  // Similar wording
+  "\n🔍 [ACP] No compressed blocks exist yet - nothing to search.\n",
+  "\n🔍 [ACP] No compressed blocks exist yet – nothing to search.\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search!\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search..\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search. extra\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing to search (yet).\n",
+  "\n🔍 [ACP] No compressed blocks exist yet —  nothing to search.\n",
+  "\n🔍 [ACP] no compressed blocks exist yet — nothing to search.\n",
+  "\n🔍 [ACP] No compressed blocks exist yet—nothing to search.\n",
+  "\n🔍 [ACP]  No compressed blocks exist yet — nothing to search.\n",
+  "\n🔍[ACP] No compressed blocks exist yet — nothing to search.\n",
+  "\n🔍 [ACP] No compressed block exists yet — nothing to search.\n",
+  "\n🔍 [ACP] No compressed blocks yet — nothing to search.\n",
+  "\n🔍 [ACP] No compressed blocks exist yet — nothing found.\n",
+  '\n🔍 [ACP] Found 0 block(s) for "example":\n',
+  '\n🔍 [ACP] Found 0 summary block(s) for "example" — but 0 folded original(s) match:\n',
+  '\n🔍 [ACP] Found 0 block(s) for "":\n',
+  `\n[ACP] ${SEARCH_EMPTY_MARKER}\n`,
+  `\n📦 [ACP] ${SEARCH_EMPTY_MARKER}\n`,
+  `----\n${SEARCH_EMPTY_LINE}\n`,
+  `--\n${SEARCH_EMPTY_LINE}\n`,
+  `--- x\n${SEARCH_EMPTY_LINE}\n`,
+  `${SAMPLE_ACTIVITY_SEARCH_EMPTY.trimEnd()} ok\n`,
+  // Ordinary prose
+  SEARCH_EMPTY_MARKER,
+  "There are no compressed blocks in this conversation yet. I will read the files directly.",
+  "当前还没有压缩块，我直接检查相关文件。",
+];
+
+test("activity search-empty schema accepts bare shape and prevents fake query/count fields", (t) => {
+  const { findRenderer } = mountClient(t);
+  const schema = findRenderer("activity-notice", 1).schema;
+
+  const valid = schema.safeParse({ kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY });
+  assert.equal(valid.success, true);
+  assert.deepEqual(valid.data, { kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY });
+
+  const withFake = schema.safeParse({
+    kind: "search-empty",
+    raw: SAMPLE_ACTIVITY_SEARCH_EMPTY,
+    query: "fake",
+    count: 1,
+    originals: false,
+  });
+  if (withFake.success) {
+    assert.equal(Object.hasOwn(withFake.data as object, "query"), false);
+    assert.equal(Object.hasOwn(withFake.data as object, "count"), false);
+    assert.equal(Object.hasOwn(withFake.data as object, "originals"), false);
+  }
+
+  assert.equal(schema.safeParse({ kind: "search-empty" }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-empty", raw: 123 }).success, false);
+  assert.equal(schema.safeParse({
+    kind: "search",
+    raw: SAMPLE_ACTIVITY_SEARCH_EMPTY,
+    query: "",
+    count: 0,
+    originals: false,
+  }).success, false);
+});
+
+test("activity search-empty transformer preserves raw verbatim without query/count and keeps search controls", (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const schema = findRenderer("activity-notice", 1).schema;
+
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const [id, text] of SEARCH_EMPTY_VARIANTS) {
+      const result = run({ item: { type: "assistant_message", text }, phase });
+      assert.ok(result, `expected search-empty for ${id} (${phase})`);
+      assert.equal(result.items.length, 1);
+      const [item] = result.items;
+      assert.equal(item.type, "plugin");
+      assert.equal(item.kind, "activity-notice");
+      assert.equal(item.version, 1);
+      assert.deepEqual(Object.keys(item.data as object).sort(), ["kind", "raw"]);
+      const parsed = schema.parse(item.data) as Record<string, unknown>;
+      assert.deepEqual(parsed, { kind: "search-empty", raw: text });
+      assert.equal(Object.hasOwn(parsed, "query"), false);
+      assert.equal(Object.hasOwn(parsed, "count"), false);
+      assert.equal(Object.hasOwn(parsed, "originals"), false);
+    }
+
+    for (const [text, originals] of [
+      [SAMPLE_ACTIVITY_SEARCH_BLOCKS, false],
+      [SAMPLE_ACTIVITY_SEARCH_ORIGINALS, true],
+    ] as const) {
+      const result = run({ item: { type: "assistant_message", text }, phase });
+      assert.ok(result);
+      const [item] = result.items;
+      assert.ok(item?.type === "plugin" && item.kind === "activity-notice" && item.version === 1);
+      assert.deepEqual(schema.parse(item.data), {
+        kind: "search",
+        raw: text,
+        query: "example",
+        count: 2,
+        originals,
+      });
+    }
+  }
+});
+
+test("activity search-empty rejects quotes, code, errors, mixed body, truncated and similar wording", (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+
+  for (const text of SEARCH_EMPTY_NEGATIVES) {
+    for (const phase of ["streaming", "complete"] as const) {
+      assert.equal(
+        run({ item: { type: "assistant_message", text }, phase }),
+        undefined,
+        `${phase}: ${JSON.stringify(text)}`,
+      );
+    }
+  }
+
+  for (const phase of ["streaming", "complete"] as const) {
+    const dup = assertLosslessSequence(
+      run, findRenderer, `${SEARCH_EMPTY_LINE}\n${SEARCH_EMPTY_LINE}\n`, phase,
+      ["activity-notice"],
+      "duplicate search-empty batch",
+    );
+    assert.deepEqual(dup[0].data, {
+      kind: "search-batch",
+      raw: `${SEARCH_EMPTY_LINE}\n${SEARCH_EMPTY_LINE}\n`,
+      entries: [{ kind: "search-empty" }, { kind: "search-empty" }],
+    });
+
+    const withSentence = assertLosslessSequence(
+      run, findRenderer, `${SEARCH_EMPTY_LINE}\nLet me read the file instead.\n`, phase,
+      ["activity-notice"],
+      "search-empty with complete sentence",
+    );
+    assert.deepEqual(withSentence[0].data, {
+      kind: "search-empty",
+      raw: SEARCH_EMPTY_LINE,
+      trailingMarkdown: "\nLet me read the file instead.\n",
+    });
+
+    // Current activity-notice blank-break rule accepts HR + unpunctuated prose after blank line;
+    // flagged to coordinator for review against receipt-sequence isBody strictness.
+    const withHrText = assertLosslessSequence(
+      run, findRenderer, `${SAMPLE_ACTIVITY_SEARCH_EMPTY}\n---\nMore text\n`, phase,
+      ["activity-notice"],
+      "search-empty with blank-line HR + More text",
+    );
+    assert.deepEqual(withHrText[0].data, {
+      kind: "search-empty",
+      raw: SAMPLE_ACTIVITY_SEARCH_EMPTY.trimEnd(),
+      trailingMarkdown: "\n\n---\nMore text\n",
+    });
+  }
+});
+
+for (const [variant, raw] of [
+  ["reported", SAMPLE_ACTIVITY_SEARCH_EMPTY],
+  ["sep-crlf", `\r\n\r\n---\r\n\r\n\r\n${SEARCH_EMPTY_LINE}\r\n`],
+] as const) {
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const locale of ["zh-CN", "en"] as const) {
+      const en = locale === "en";
+      for (const compact of [true, false]) {
+        const width = compact ? "352" : "775";
+        test(`activity search-empty renders Search notice and round-trips details/raw (${variant}, ${phase}, ${locale}, ${width})`, async (t) => {
+          const { transformer, findRenderer } = mountClient(t);
+          const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+          const result = run({ item: { type: "assistant_message", text: raw }, phase });
+          assert.ok(result);
+          const [item] = result.items;
+          assert.ok(item?.type === "plugin" && item.kind === "activity-notice" && item.version === 1);
+          const data = findRenderer(item.kind, item.version).schema.parse(item.data);
+          const summary = en ? "Search · No compressed blocks" : "搜索 · 暂无压缩块";
+          const showRawLabel = en ? "Show original notice" : "查看原始通知";
+          const hideRawLabel = en ? "Hide original notice" : "收起原始通知";
+          const trimmed = raw.trim();
+
+          for (const light of [false, true]) {
+            const view = await renderPluginItem(t, item.kind, item.version, data, locale, {
+              compact,
+              light,
+              findRenderer,
+            });
+            let detailsText = "";
+            for (const [press, expanded, showRaw] of [
+              [null, false, false],
+              [0, true, false],
+              [1, true, true],
+              [1, true, false],
+              [0, false, false],
+            ] as const) {
+              if (press !== null) await view.pressButton(press);
+              const buttons = view.buttons();
+              assert.equal(buttons.length, expanded ? 2 : 1);
+              const [header, toggle] = buttons;
+              assert.equal(header.props["aria-expanded"], expanded);
+              assert.equal(header.props.accessibilityState.expanded, expanded);
+              assert.equal(header.props.accessibilityLabel, summary);
+              assert.equal(header.findAll((n) => n.props.numberOfLines === 1).length, 1);
+
+              const headerIcons = header.findAll((n) => String(n.type) === "Icon").map((n) => n.props.name);
+              assert.deepEqual(headerIcons, ["Search", expanded ? "ChevronDown" : "ChevronRight"]);
+
+              const rendered = view.text();
+              assert.ok(rendered.startsWith(summary));
+              if (!expanded) {
+                assert.equal(rendered, summary);
+                assert.doesNotMatch(rendered, /🔍|\[ACP\]|nothing to search|No compressed blocks exist yet/);
+              } else {
+                assert.equal(toggle.props["aria-expanded"], showRaw);
+                assert.equal(toggle.props.accessibilityLabel, showRaw ? hideRawLabel : showRawLabel);
+                const toggleIcons = toggle.findAll((n) => String(n.type) === "Icon").map((n) => n.props.name);
+                assert.deepEqual(toggleIcons, [showRaw ? "ChevronDown" : "ChevronRight"]);
+
+                const body = rendered.slice(summary.length);
+                const label = showRaw ? hideRawLabel : showRawLabel;
+                const explanation = body.slice(0, body.indexOf(label));
+                assert.ok(explanation.trim().length > 0);
+                assert.match(explanation, en ? /compress|block|search/i : /压缩|块|搜索/);
+                assert.doesNotMatch(explanation, /\{\{|\[object Object\]|\[ACP\]|🔍|— nothing to search/);
+                assert.doesNotMatch(
+                  explanation,
+                  en ? /\b(?:Query|Matches)\b|“”|""|\b0\s+blocks?\b/i : /查询|命中|「」|""|0\s*(?:个块|条)/,
+                );
+                if (!showRaw) {
+                  if (detailsText) assert.equal(rendered, detailsText);
+                  detailsText = rendered;
+                }
+              }
+
+              const rawNodes = view.tree.root.findAll(
+                (n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === trimmed,
+              );
+              assert.equal(rawNodes.length, Number(showRaw));
+              assert.equal(rendered.split(SEARCH_EMPTY_MARKER).length - 1, Number(showRaw));
+            }
+          }
+        });
+      }
+    }
+  }
+}
+
+test("activity search-empty resets disclosure when item raw changes and works on iOS without fontSize", async (t) => {
+  const view = await renderPluginItem(
+    t,
+    "activity-notice",
+    1,
+    { kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY },
+    "zh-CN",
+    { compact: true, platform: "ios", omitFontSize: true, light: true },
+  );
+  assert.equal(view.text(), "搜索 · 暂无压缩块");
+  await view.pressButton(0);
+  await view.pressButton(1);
+  assert.equal(view.buttons()[1].props["aria-expanded"], true);
+  assert.equal(view.text().split(SEARCH_EMPTY_MARKER).length - 1, 1);
+
+  await view.updateData({
+    kind: "search",
+    raw: SAMPLE_ACTIVITY_SEARCH_BLOCKS,
+    query: "example",
+    count: 2,
+    originals: false,
+  });
+  assert.equal(view.buttons().length, 1);
+  assert.equal(view.buttons()[0].props["aria-expanded"], false);
+  assert.equal(view.text(), "搜索「example」· 命中 2 个块");
+});
+
+const BLOCKS_EMPTY_SURFACE = "pack=default | host=billion-context 0.1.219 (647986a3)";
+const BLOCKS_EMPTY_HEADER = "COMPRESSED — 0 blocks | 0 original → 0 summary";
+const BLOCKS_EMPTY_TITLE = "📊 [ACP] acp_status result:";
+const SAMPLE_ACTIVITY_BLOCKS_EMPTY = [
+  "",
+  BLOCKS_EMPTY_TITLE,
+  "[acp-status]",
+  `ACTIVE SURFACE: ${BLOCKS_EMPTY_SURFACE}`,
+  "",
+  BLOCKS_EMPTY_HEADER,
+  "[/acp-status]",
+  "",
+].join("\n");
+const SAMPLE_ACTIVITY_BLOCKS_EMPTY_NO_SURFACE = `\r\n\r\n---\r\n\r\n[acp-status]\r\n${BLOCKS_EMPTY_HEADER}\r\n[/acp-status]\r\n`;
+
+test("activity blocks-empty schema, transformer, independent pair, and strict fallbacks", (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const schema = findRenderer("activity-notice", 1).schema;
+
+  // Schema keeps minimal shape without fake total/original/summary/rows/tiers fields.
+  const stripped = schema.parse({
+    kind: "blocks-empty",
+    raw: SAMPLE_ACTIVITY_BLOCKS_EMPTY,
+    surface: BLOCKS_EMPTY_SURFACE,
+    total: 0,
+    original: "0",
+    summary: "0",
+    rows: [],
+    tiers: "T1: 0 (0 blocks)",
+  }) as Record<string, unknown>;
+  assert.deepEqual(stripped, {
+    kind: "blocks-empty",
+    raw: SAMPLE_ACTIVITY_BLOCKS_EMPTY,
+    surface: BLOCKS_EMPTY_SURFACE,
+  });
+  assert.equal(schema.safeParse({ kind: "blocks-empty" }).success, false);
+  assert.equal(schema.safeParse({ kind: "blocks-empty", raw: "x", surface: 123 }).success, false);
+  assert.equal(schema.safeParse({
+    kind: "blocks", raw: "x", total: 0, original: "0", summary: "0", rows: [],
+  }).success, false);
+
+  const positives: Array<[string, string | undefined]> = [
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY, BLOCKS_EMPTY_SURFACE],
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY_NO_SURFACE, undefined],
+    [`[acp-status]\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]`, undefined],
+    [`\n\n---\n\n${BLOCKS_EMPTY_TITLE}\n[acp-status]\nACTIVE SURFACE: pack=default v1.2\n\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]\n`, "pack=default v1.2"],
+    [`[acp-status]\nACTIVE SURFACE: host=billion-context 0.1.219 (647986a3)\n\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]\n`, "host=billion-context 0.1.219 (647986a3)"],
+  ];
+  const negatives = [
+    `> [acp-status]\n> ${BLOCKS_EMPTY_HEADER}\n> [/acp-status]\n`,
+    `\`\`\`text\n${SAMPLE_ACTIVITY_BLOCKS_EMPTY.trim()}\n\`\`\`\n`,
+    `    [acp-status]\n    ${BLOCKS_EMPTY_HEADER}\n    [/acp-status]\n`,
+    `Prefix\n${SAMPLE_ACTIVITY_BLOCKS_EMPTY}`,
+    `---\n---\n[acp-status]\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]\n`,
+    `${BLOCKS_EMPTY_TITLE}\n[acp-status]\n${BLOCKS_EMPTY_HEADER}\n`,
+    `[acp-status]\n${BLOCKS_EMPTY_HEADER}\n[/other]\n`,
+    `[acp-status]\nCOMPRESSED — 0 blocks | 0.1K original → 0 summary\n[/acp-status]`,
+    `[acp-status]\nCOMPRESSED — 0 blocks | 0 original → 1 summary\n[/acp-status]`,
+    `[acp-status]\nCOMPRESSED — 0 blocks | 0B original → 0B summary\n[/acp-status]`,
+    `[acp-status]\n${BLOCKS_EMPTY_HEADER}\n\n  b1 (T1)  0→0  1 msgs\n    "contradiction"\n[/acp-status]`,
+    `[acp-status]\n${BLOCKS_EMPTY_HEADER}\n\n0 of 0 shown.\n[/acp-status]`,
+    `[acp-status]\n${BLOCKS_EMPTY_HEADER}\nTier usage: T1: 0 (0 blocks) | T2: 0 (0 blocks)\n\n[/acp-status]`,
+    `[acp-status]\nACTIVE SURFACE: unknown=foo\n\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]`,
+    `[acp-status]\nACTIVE SURFACE: ${BLOCKS_EMPTY_SURFACE}\n${BLOCKS_EMPTY_HEADER}\n[/acp-status]`,
+    `${BLOCKS_EMPTY_TITLE}\n[acp-status]\nSQLITE_ERROR: no such table: blocks\n[/acp-status]`,
+    `${BLOCKS_EMPTY_TITLE}\n[acp-status]\n${BLOCKS_EMPTY_HEADER}\nSQLITE_CORRUPT\n[/acp-status]`,
+    `[acp-status]\nCOMPRESSED — 1 blocks | 34.4K original → 1.2K summary\n\n[/acp-status]`,
+    '\n🔍 [ACP] Found 0 block(s) for "example":\n',
+    BLOCKS_EMPTY_HEADER,
+  ];
+
+  for (const phase of ["streaming", "complete"] as const) {
+    // Two independent reported messages emit two separate cards without cross-suppression.
+    const pair = [SAMPLE_ACTIVITY_BLOCKS_EMPTY, SAMPLE_ACTIVITY_BLOCKS_EMPTY].map((text) =>
+      run({ item: { type: "assistant_message", text }, phase }),
+    );
+    assert.ok(pair[0] && pair[1]);
+    assert.notEqual(pair[0].items[0], pair[1].items[0]);
+
+    for (const [text, surface] of positives) {
+      const res = run({ item: { type: "assistant_message", text }, phase });
+      assert.ok(res && res.items.length === 1);
+      const [item] = res.items;
+      assert.ok(item.type === "plugin" && item.kind === "activity-notice" && item.version === 1);
+      assert.deepEqual(
+        Object.keys(item.data as object).sort(),
+        surface ? ["kind", "raw", "surface"] : ["kind", "raw"],
+      );
+      assert.deepEqual(schema.parse(item.data), {
+        kind: "blocks-empty",
+        raw: text,
+        ...(surface ? { surface } : {}),
+      });
+    }
+    for (const text of negatives) {
+      assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `${phase}: ${JSON.stringify(text)}`);
+    }
+    const repeated = assertLosslessSequence(
+      run, findRenderer, `${SAMPLE_ACTIVITY_BLOCKS_EMPTY}\n${SAMPLE_ACTIVITY_BLOCKS_EMPTY}`, phase,
+      ["activity-notice", "activity-notice"],
+      "consecutive blocks-empty reports",
+    );
+    assert.equal(repeated[0].data.kind, "blocks-empty");
+    assert.equal(repeated[1].data.kind, "blocks-empty");
+
+    const zeroExpand = assertLosslessSequence(
+      run, findRenderer, "\n📤 [ACP] Block b1 content — 0 item(s)\n", phase,
+      ["activity-notice"],
+      "0 item(s) expand receipt",
+    );
+    assert.deepEqual(zeroExpand[0].data, {
+      kind: "expand",
+      raw: "\n📤 [ACP] Block b1 content — 0 item(s)\n",
+      id: "b1",
+      count: 0,
+      full: false,
+    });
+    // Existing controls stay intact.
+    assert.equal((schema.parse(run({ item: { type: "assistant_message", text: SAMPLE_ACTIVITY_BLOCKS }, phase })!.items[0].data) as { kind: string }).kind, "blocks");
+    assert.equal((schema.parse(run({ item: { type: "assistant_message", text: SAMPLE_ACTIVITY_SEARCH_EMPTY }, phase })!.items[0].data) as { kind: string }).kind, "search-empty");
+    assert.equal((schema.parse(run({ item: { type: "assistant_message", text: SAMPLE_ACTIVITY_SEARCH_BLOCKS }, phase })!.items[0].data) as { kind: string }).kind, "search");
+  }
+});
+
+test("activity blocks-empty renders single-line Layers card, optional surface/raw round-trip, and resets cleanly", async (t) => {
+  const configs = [
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY, BLOCKS_EMPTY_SURFACE, "zh-CN", true, false],
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY, BLOCKS_EMPTY_SURFACE, "en", false, true],
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY_NO_SURFACE, undefined, "zh-CN", false, true],
+    [SAMPLE_ACTIVITY_BLOCKS_EMPTY_NO_SURFACE, undefined, "en", true, false],
+  ] as const;
+
+  for (const [raw, surface, locale, compact, light] of configs) {
+    const en = locale === "en";
+    const summary = en ? "Compression · No compressed blocks" : "压缩状态 · 暂无压缩块";
+    const surfaceLabel = en ? "Surface" : "环境";
+    const view = await renderPluginItem(
+      t,
+      "activity-notice",
+      1,
+      { kind: "blocks-empty", raw, ...(surface ? { surface } : {}) },
+      locale,
+      { compact, light },
+    );
+    const trimmed = raw.trim();
+    let detailsText = "";
+    for (const [press, expanded, showRaw] of [
+      [null, false, false],
+      [0, true, false],
+      [1, true, true],
+      [1, true, false],
+      [0, false, false],
+    ] as const) {
+      if (press !== null) await view.pressButton(press);
+      const [header, toggle] = view.buttons();
+      assert.equal(view.buttons().length, expanded ? 2 : 1);
+      assert.equal(header.props["aria-expanded"], expanded);
+      assert.equal(header.props.accessibilityLabel, summary);
+      assert.equal(header.findAll((n) => n.props.numberOfLines === 1).length, 1);
+      assert.deepEqual(
+        header.findAll((n) => String(n.type) === "Icon").map((n) => n.props.name),
+        ["Layers", expanded ? "ChevronDown" : "ChevronRight"],
+      );
+      const text = view.text();
+      if (!expanded) {
+        assert.equal(text, summary);
+      } else {
+        assert.equal(toggle.props["aria-expanded"], showRaw);
+        assert.match(text, en ? /compress|block/i : /压缩|块/);
+        assert.equal(text.includes(surfaceLabel), Boolean(surface));
+        if (surface) assert.equal(text.split(surface).length - 1, showRaw ? 2 : 1);
+        else assert.doesNotMatch(text, /pack=|host=/);
+        if (!showRaw) {
+          if (detailsText) assert.equal(text, detailsText);
+          detailsText = text;
+        }
+      }
+      assert.equal(
+        view.tree.root.findAll((n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === trimmed).length,
+        Number(showRaw),
+      );
+      assert.equal(text.split(BLOCKS_EMPTY_HEADER).length - 1, Number(showRaw));
+    }
+  }
+
+  // Independent sibling cards + switching data resets disclosure on iOS without fontSize.
+  const first = await renderPluginItem(t, "activity-notice", 1, { kind: "blocks-empty", raw: SAMPLE_ACTIVITY_BLOCKS_EMPTY, surface: BLOCKS_EMPTY_SURFACE }, "zh-CN", { compact: true, platform: "ios", omitFontSize: true, light: true });
+  const second = await renderPluginItem(t, "activity-notice", 1, { kind: "blocks-empty", raw: SAMPLE_ACTIVITY_BLOCKS_EMPTY, surface: BLOCKS_EMPTY_SURFACE }, "zh-CN", { compact: true, platform: "ios", omitFontSize: true, light: true });
+  await first.pressButton(0);
+  await first.pressButton(1);
+  assert.equal(second.buttons().length, 1);
+  assert.equal(second.text(), "压缩状态 · 暂无压缩块");
+  await first.updateData({ kind: "blocks-empty", raw: SAMPLE_ACTIVITY_BLOCKS_EMPTY_NO_SURFACE });
+  assert.equal(first.buttons().length, 1);
+  assert.equal(first.buttons()[0].props["aria-expanded"], false);
+});
+
+function unorderedNestedListSample(lang: "garden" | "greenhouse", eol: "LF" | "CRLF") {
+  const nl = eol === "LF" ? "\n" : "\r\n";
+  const en = lang === "greenhouse";
+  const intro = en
+    ? "Received `[garden]` (`ab123456`) review results for **Garden Plan**, scheduled as follows:"
+    : "已收到 `[garden]`（`ab123456`）对 **花园计划** 的复核结果，安排如下：";
+  const parent1 = en
+    ? "- **Greenhouse A (status: `PENDING`, 7 items)**: dispatched `[team]` (`abc`, dir `garden`) for the 7 items below:"
+    : "- **温室 A（状态：`PENDING`，7 项）**：已派发 `[team]`（`abc`，目录 `garden`）完成以下 7 项：";
+  const children = en
+    ? [
+      "  1. Check `soil` and `water` logs before handoff.",
+      "  2. Review `west`.",
+      "  3. Sort `seed`.",
+      "  4. Schedule watering.",
+      "  5. Review `a`, `b`, and `c`.",
+      "  6. Standardize sensor error handling: remove old hints, keep logs.",
+      "  7. `north` maps to `south`.",
+    ]
+    : [
+      "  1. 交接之前核对 `soil` 与 `water` 记录。",
+      "  2. 复核 `west`。",
+      "  3. 整理 `seed`。",
+      "  4. 安排浇水。",
+      "  5. 复核 `a` 和 `b` 以及 `c`。",
+      "  6. 统一传感器错误处理：移除旧提示，保留记录。",
+      "  7. `north` 对应 `south`。",
+    ];
+  const parent2 = en
+    ? "- **Greenhouse B (`dew` and `iris`)**: assigned `[team]` (`xyz`), under review."
+    : "- **温室 B（`dew` 和 `iris`）**：已安排 `[team]`（`xyz`），复核中。";
+  const closing = en
+    ? "I will keep tracking and report back once done."
+    : "我会持续跟进，完成后汇报。";
+  const body = [intro, "", parent1, ...children, parent2, "", closing].join(nl);
+  const s = en
+    ? { ranges: ["m87210–m87254", "m87261–m87298"], blocks: 2, tokens: 24810, foldedAt: "2039-08-03 16:45:12" }
+    : { ranges: ["m87110–m87148"], blocks: 1, tokens: 16420, foldedAt: "2039-07-14 09:18:27" };
+  const allLines = [intro, parent1, ...children, parent2, closing];
+  const codes = [...body.matchAll(/`[^`]+`/g)].map((m) => m[0]);
+  const prefix = en ? nl : "";
+  const header = `📦 [ACP] Compressed ${s.ranges.join(", ")} → ${s.blocks} block(s), ~${s.tokens} tokens saved.`;
+  const stamp = `] folded at ${s.foldedAt}`;
+  const receiptLine = header + stamp;
+  const raw = prefix + receiptLine;
+  const trailing = nl + body;
+  const input = raw + trailing;
+  const protection = " Excluded 1 protected message(s) m87120 from compression range (recent/last-user zone) — "
+    + "they stay visible outside the new block; do not target them in another compress call.";
+  const negatives = [
+    raw.slice(0, -1) + trailing,
+    prefix + header + trailing,
+    prefix + header + stamp + stamp + trailing,
+    raw.replace(s.foldedAt, en ? "2039-02-29 16:45:12" : "2039-02-29 09:18:27") + trailing,
+    raw.replace(s.foldedAt, en ? "2039-08-03 24:00:00" : "2039-07-14 24:00:00") + trailing,
+    prefix + header + protection + stamp + trailing,
+    prefix + header + " " + MEDIA_WARNING(1) + stamp + trailing,
+    prefix + header + " Unknown detail." + stamp + trailing,
+    "Inline " + raw + trailing,
+    "Example:" + nl + raw + trailing,
+    "    " + receiptLine + trailing,
+    "> " + receiptLine + trailing,
+    raw + "\r" + body,
+    input.replace(intro + nl + nl, intro + nl),
+    input.replace(intro, en ? "Example:" : "回执示例："),
+    input.replace(intro, en ? "Diagnostic:" : "诊断："),
+    input.replace(children[0], children[0].slice(2)),
+    input.replace(children[0], children[0].slice(1)),
+    input.replace(children[0], "   " + children[0]),
+    input.replace(children[1], "\t" + children[1].trimStart()),
+    input.replace(children[1], "  - " + children[1].slice(5)),
+    input.replace(children[1], "  2."),
+    input.replace(children[1], "  2." + children[1].slice(5)),
+    input.replace(children[1], "  2.     " + children[1].slice(5)),
+    input.replace(parent1 + nl + children[0], parent1 + nl + nl + children[0]),
+    input.replace(parent2, "*" + parent2.slice(1)),
+    input.replace(parent2, "+" + parent2.slice(1)),
+    input.replace(parent2, "-" + parent2.slice(2)),
+    input.replace(parent2 + nl + nl + closing, parent2 + nl + closing),
+    input.slice(0, -1),
+    input.replace("`west`", "`west"),
+    input.replace(en ? "items)**" : "项）**", en ? "items)" : "项）"),
+    input.replace(children[1], en ? "  2. See [care](docs/care.md" : "  2. 参阅 [养护](docs/care.md"),
+    input.replace(children[3], en ? "  4. > quoted note" : "  4. > 引用说明"),
+    input.replace(children[5], en ? "  6. Error: sensor offline." : "  6. 错误：传感器离线。"),
+    input.replace(children[5], en ? "  6. Warning: retry later." : "  6. 告警：稍后重试。"),
+    input.replace(children[5], "  6. [System Error] busy."),
+    input.replace(children[5], "  6. [WARN] busy."),
+    input.replace(children[5], "  6. ⚠ pending"),
+    ...[
+      en ? "Errors: partial." : "错误：中断。",
+      "⚠ pending",
+      "[System Error] busy.",
+      "[acp-status]",
+      "```js",
+      "📦 [ACP] Compre",
+    ].map((x) => input + nl + x),
+  ];
+  return { s, raw, receiptLine, trailing, input, allLines, codes, negatives };
+}
+
+for (const lang of ["garden", "greenhouse"] as const) {
+  for (const eol of ["LF", "CRLF"] as const) {
+    for (const phase of ["streaming", "complete"] as const) {
+      const sample = unorderedNestedListSample(lang, eol);
+      test(`unordered nested numbered list receipt preserves Markdown outside the card (${lang}, ${eol}, ${phase})`, async (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        const { input, raw, trailing, receiptLine, s, allLines, codes } = sample;
+        const result = run({ item: { type: "assistant_message", text: input }, phase });
+        assert.ok(result, `expected compression-notice for ${lang} (${eol}, ${phase})`);
+        assert.equal(result.items.length, 1);
+        const [item] = result.items;
+        assert.ok(item?.type === "plugin" && item.kind === "compression-notice" && item.version === 1);
+        const data = findRenderer(item.kind, item.version).schema.parse(item.data) as CompressionNotice;
+        assert.equal(data.leadingMarkdown, undefined);
+        assert.deepEqual(data, {
+          raw, trailingMarkdown: trailing, ranges: s.ranges, blocks: s.blocks, tokens: s.tokens,
+          foldedAt: s.foldedAt, mediaCounts: [], hasOtherWarnings: false,
+        });
+        assert.equal(data.raw + data.trailingMarkdown, input);
+        for (const locale of ["zh-CN", "en"] as const) {
+          const en = locale === "en";
+          const summary = en
+            ? `Compressed ${s.blocks} ${s.blocks === 1 ? "block" : "blocks"} · ~${s.tokens.toLocaleString(locale)} tokens saved`
+            : `已压缩 ${s.blocks} 块 · 约省 ${s.tokens.toLocaleString(locale)} 个 token`;
+          const view = await renderPluginItem(t, item.kind, item.version, data, locale, {
+            compact: phase === "streaming", light: eol === "LF", findRenderer,
+          });
+          for (const [button, expanded, original] of [
+            [null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false],
+          ] as const) {
+            if (button !== null) await view.pressButton(button);
+            const [header, toggle] = view.buttons();
+            assert.equal(view.buttons().length, expanded ? 2 : 1);
+            assert.equal(header.props["aria-expanded"], expanded);
+            assert.equal(header.props.accessibilityLabel, summary);
+            assert.equal(toggle?.props["aria-expanded"], expanded ? original : undefined);
+            const markdown = (node: ReactTestInstance) => String(node.type) === "SdkMarkdown";
+            const markdownNodes = view.tree.root.findAll(markdown);
+            assert.deepEqual(markdownNodes.map((n) => n.props.children), [trailing]);
+            assert.equal(header.parent!.findAll(markdown).length, 0);
+            const wrapViews = view.tree.root.findAll(
+              (n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere",
+            );
+            assert.equal(wrapViews.length, 1);
+            assert.equal(markdownNodes[0].parent, wrapViews[0]);
+            const rendered = view.text();
+            assert.ok(rendered.startsWith(summary));
+            assert.ok(rendered.endsWith(trailing));
+            assert.equal(rendered.split(receiptLine).length - 1, Number(original));
+            for (const part of [...s.ranges, s.foldedAt]) {
+              assert.equal(rendered.split(part).length - 1, Number(expanded) + Number(original));
+            }
+            for (const line of allLines) {
+              assert.equal(rendered.split(line).length - 1, 1, line);
+            }
+            assert.deepEqual(rendered.match(/`[^`]+`/g) ?? [], codes);
+            if (original) {
+              assert.equal(
+                view.tree.root.findAll(
+                  (n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === receiptLine,
+                ).length,
+                1,
+              );
+            }
+          }
+        }
+      });
+
+      test(`unordered nested numbered list receipt rejects unsafe or malformed Markdown (${lang}, ${eol}, ${phase})`, (t) => {
+        const { transformer, findRenderer } = mountClient(t);
+        const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+        for (const [i, text] of sample.negatives.entries()) {
+          assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `negative ${i}`);
+        }
+        const nl = eol === "LF" ? "\n" : "\r\n";
+        const withIntro = assertLosslessSequence(
+          run, findRenderer, "Intro." + nl + nl + sample.raw + sample.trailing, phase,
+          ["receipt-markdown", "compression-notice", "receipt-markdown"],
+          `unordered nested list with intro (${lang}, ${eol})`,
+        );
+        assert.deepEqual(withIntro[0].data, { markdown: "Intro." + nl + nl + (lang === "greenhouse" ? nl : "") });
+        assert.deepEqual(withIntro[2].data, { markdown: sample.trailing });
+        const withTail = assertLosslessSequence(
+          run, findRenderer, sample.input + nl + sample.receiptLine, phase,
+          ["compression-notice", "receipt-markdown", "compression-notice"],
+          `unordered nested list with trailing receipt (${lang}, ${eol})`,
+        );
+        assert.deepEqual(withTail[1].data, { markdown: sample.trailing + nl });
+      });
+    }
+  }
+}
+
+const searchHeader = (query: string, count: number, originals: boolean) =>
+  originals
+    ? `🔍 [ACP] Found 0 summary block(s) for "${query}" — but ${count} folded original(s) match:`
+    : `🔍 [ACP] Found ${count} block(s) for "${query}":`;
+const SEARCH_MIXED_ZH_SENTENCE = "已向 `[garden]` 提供花园资料继续执行 `spring` 复查、浇水及状态采集。";
+const SEARCH_MIXED_EN_SENTENCE = "Shared `[garden]` notes and continued the `spring` check, watering, and status collection.";
+const mixedSummary = (locale: string, count: number, originals: boolean) =>
+  locale.startsWith("zh")
+    ? (originals ? `搜索 · 仅原文命中 ${count} 条` : `搜索 · 命中 ${count} 个块`)
+    : (originals ? `Search · ${count} folded ${count === 1 ? "original" : "originals"}` : `Search · ${count} ${count === 1 ? "block" : "blocks"}`);
+
+type SearchView = Awaited<ReturnType<typeof renderPluginItem>>;
+type SearchNoticeData = { kind: "search"; raw: string; query: string; count: number; originals: boolean; trailingMarkdown?: string };
+
+function setupSearch(t: TestContext) {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const schema = findRenderer("activity-notice", 1).schema;
+  const parse = (text: string, phase: "streaming" | "complete", label: string): SearchNoticeData => {
+    const result = run({ item: { type: "assistant_message", text }, phase });
+    assert.ok(result && result.items.length === 1, `${label} (${phase}) dropped`);
+    const [item] = result.items;
+    assert.ok(item.type === "plugin" && item.kind === "activity-notice" && item.version === 1, `${label} (${phase}) kind`);
+    const parsed = schema.parse(item.data) as { kind: string; raw: string; trailingMarkdown?: string };
+    assert.equal(parsed.kind, "search", `${label} (${phase}) subKind`);
+    assert.equal(parsed.raw + (parsed.trailingMarkdown ?? ""), text, `${label} (${phase}) lossless`);
+    if (parsed.trailingMarkdown !== undefined) assert.match(parsed.trailingMarkdown, /^\r?\n/, `${label} (${phase}) trailing nl`);
+    return parsed as SearchNoticeData;
+  };
+  return { run, schema, findRenderer, parse };
+}
+
+function assertQueryHidden(view: SearchView, query: string, label: string) {
+  assert.equal(view.text().includes(query), false, `${label}: query visible outside raw`);
+  for (const b of view.buttons()) assert.equal(String(b.props.accessibilityLabel ?? "").includes(query), false, `${label}: query in aria-label`);
+}
+
+function assertRawNode(view: SearchView, rawTrimmed: string, count: number) {
+  assert.equal(view.tree.root.findAll((n) => String(n.type) === "Text" && n.props.selectable === true && n.props.children === rawTrimmed).length, count);
+}
+
+test("mixed activity search parses LF/CRLF, blank-line and single-line prose, streaming growth, and keeps non-target schemas intact", (t) => {
+  const { schema, parse } = setupSearch(t);
+  const cases = [
+    ["", "spring", 5, false, `\n${SEARCH_MIXED_ZH_SENTENCE}`],
+    ["\n\n---\n\n", "spring", 5, true, `\n\n${SEARCH_MIXED_ZH_SENTENCE}`],
+    ["\r\n---\r\n\r\n", "garden/iris", 1, false, `\r\n${SEARCH_MIXED_EN_SENTENCE}`],
+    ["\r\n\r\n", "garden/iris", 1, true, `\r\n\r\n${SEARCH_MIXED_EN_SENTENCE}`],
+  ] as const;
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const [prefix, query, count, originals, trailing] of cases) {
+      const raw = prefix + searchHeader(query, count, originals);
+      assert.deepEqual(parse(raw + trailing, phase, query), { kind: "search", raw, query, count, originals, trailingMarkdown: trailing });
+    }
+  }
+  const baseHeader = searchHeader("spring", 5, false);
+  for (const step of [
+    baseHeader, `${baseHeader}\n`, `${baseHeader}\n\n`,
+    `${baseHeader}\n\n已向 \`[garden]\` 提供花园资料`,
+    `${baseHeader}\n\n${SEARCH_MIXED_ZH_SENTENCE}`,
+    `${baseHeader}\n${SEARCH_MIXED_ZH_SENTENCE}`,
+    `${baseHeader}\n${SEARCH_MIXED_ZH_SENTENCE}\n\n后续继续采样。`,
+  ]) {
+    assert.equal(parse(step, "streaming", "growth").trailingMarkdown, step.trimEnd() === baseHeader ? undefined : step.slice(baseHeader.length));
+  }
+  assert.equal(schema.safeParse({ kind: "search", raw: baseHeader, query: "spring", count: 5, originals: false, trailingMarkdown: 123 }).success, false);
+  assert.deepEqual(
+    schema.parse({ kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY, trailingMarkdown: `\n${SEARCH_MIXED_ZH_SENTENCE}` }),
+    { kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY, trailingMarkdown: `\n${SEARCH_MIXED_ZH_SENTENCE}` },
+  );
+  assert.equal(schema.safeParse({ kind: "search-empty", raw: SAMPLE_ACTIVITY_SEARCH_EMPTY, trailingMarkdown: 123 }).success, false);
+  assert.deepEqual(schema.parse({ kind: "expand", raw: SAMPLE_ACTIVITY_EXPAND, id: "b2", count: 48, full: false, trailingMarkdown: `\n${SEARCH_MIXED_ZH_SENTENCE}` }), { kind: "expand", raw: SAMPLE_ACTIVITY_EXPAND, id: "b2", count: 48, full: false });
+});
+
+test("mixed activity search renders single-line summary, English singular/plural, web Markdown outside card, query only in raw, and raw round-trip", async (t) => {
+  const { findRenderer, parse } = setupSearch(t);
+  const matrix = [
+    ["zh-CN", 5, false], ["zh-CN", 5, true],
+    ["en", 5, false], ["en", 1, false], ["en", 5, true], ["en", 1, true],
+  ] as const;
+  for (const [locale, count, originals] of matrix) {
+    const expectedSummary = mixedSummary(locale, count, originals);
+    const raw = `---\n${searchHeader("orchard", count, originals)}`;
+    const trailing = `\n\n${locale === "zh-CN" ? SEARCH_MIXED_ZH_SENTENCE : SEARCH_MIXED_EN_SENTENCE}`;
+    const data = parse(raw + trailing, "complete", `${locale}-${count}-${originals}`);
+    const view = await renderPluginItem(t, "activity-notice", 1, data, locale, { platform: "web", compact: count === 1, light: originals, findRenderer });
+    const showRawLabel = locale === "en" ? "Show original notice" : "查看原始通知";
+    const hideRawLabel = locale === "en" ? "Hide original notice" : "收起原始通知";
+    const rawTrimmed = raw.trim();
+    for (const [press, expanded, showRaw] of [[null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false]] as const) {
+      if (press !== null) await view.pressButton(press);
+      const [header, toggle] = view.buttons();
+      assert.equal(view.buttons().length, expanded ? 2 : 1);
+      assert.equal(header.props["aria-expanded"], expanded);
+      assert.equal(header.props.accessibilityState.expanded, expanded);
+      assert.equal(header.props.accessibilityLabel, expectedSummary);
+      assert.equal(header.findAll((n) => n.props.numberOfLines === 1).length, 1);
+      assert.deepEqual(header.findAll((n) => String(n.type) === "Icon").map((n) => n.props.name), ["Search", expanded ? "ChevronDown" : "ChevronRight"]);
+      const markdownNodes = view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+      assert.deepEqual(markdownNodes.map((n) => n.props.children), [trailing]);
+      assert.equal(header.parent!.findAll((n) => String(n.type) === "SdkMarkdown").length, 0);
+      const wrapViews = view.tree.root.findAll((n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere");
+      assert.equal(wrapViews.length, 1);
+      assert.equal(markdownNodes[0].parent, wrapViews[0]);
+      const rendered = view.text();
+      assert.ok(rendered.startsWith(expectedSummary) && rendered.endsWith(trailing));
+      assert.equal(rendered.split(trailing).length - 1, 1);
+      assert.equal(rendered.split(rawTrimmed).length - 1, Number(showRaw));
+      if (!showRaw) {
+        assertQueryHidden(view, "orchard", `${locale}-${count}-${originals}-${expanded}`);
+        assert.equal(rendered.includes(locale === "en" ? "Query" : "查询"), false, "mixed details must omit query label");
+      } else {
+        assert.equal(rendered.split("orchard").length - 1, 1);
+      }
+      if (!expanded) assert.equal(rendered, expectedSummary + trailing);
+      else {
+        assert.equal(toggle.props["aria-expanded"], showRaw);
+        assert.equal(toggle.props.accessibilityLabel, showRaw ? hideRawLabel : showRawLabel);
+        assertRawNode(view, rawTrimmed, Number(showRaw));
+      }
+    }
+    if (locale === "zh-CN" && count === 5 && !originals) {
+      await view.pressButton(0);
+      await view.pressButton(1);
+      const grown = `${trailing}\n\n已记录浇水计划。`;
+      await view.updateData({ ...data, trailingMarkdown: grown });
+      assert.equal(view.buttons()[0].props["aria-expanded"], true);
+      assert.equal(view.buttons()[1].props["aria-expanded"], true);
+      assert.equal(view.text().split(grown).length - 1, 1);
+      await view.updateData({ kind: "search", raw: searchHeader("orchard", 2, true), query: "orchard", count: 2, originals: true, trailingMarkdown: grown });
+      assert.equal(view.buttons().length, 1);
+      assert.equal(view.buttons()[0].props["aria-expanded"], false);
+    }
+  }
+});
+
+test("search notices hide credential-hint queries outside raw notice while keeping ordinary standalone search intact", async (t) => {
+  const { findRenderer, parse } = setupSearch(t);
+  // Fictional synthetic query strings containing credential-hint keywords.
+  const secretQueries = [
+    ["demo_password_field", "en", false, "pwd"],
+    ["demo_passwd_cfg", "en", true, "passwd"],
+    ["示例密码配置", "zh-CN", false, "zh-pwd"],
+  ] as const;
+  for (const [query, locale, originals, label] of secretQueries) {
+    const headerLine = searchHeader(query, 5, originals);
+    const expectedMixed = mixedSummary(locale, 5, originals);
+    const body = locale === "en" ? SEARCH_MIXED_EN_SENTENCE : SEARCH_MIXED_ZH_SENTENCE;
+    for (const trailing of ["\n", `\n\n${body}`]) {
+      const view = await renderPluginItem(t, "activity-notice", 1, parse(headerLine + trailing, "complete", label), locale, { platform: "web", findRenderer });
+      if (trailing !== "\n") {
+        assert.equal(view.buttons()[0].findAll((n) => n.props.numberOfLines === 1).length, 1);
+        assert.equal(view.buttons()[0].props.accessibilityLabel, expectedMixed);
+      }
+      assert.ok(view.text().startsWith(expectedMixed));
+      assertQueryHidden(view, query, `${label}-closed`);
+      await view.pressButton(0);
+      assertQueryHidden(view, query, `${label}-details`);
+      await view.pressButton(1);
+      assertRawNode(view, headerLine, 1);
+      assert.equal(view.text().split(query).length - 1, 1);
+      await view.pressButton(1);
+      assertQueryHidden(view, query, `${label}-hidden`);
+      await view.pressButton(0);
+      assertQueryHidden(view, query, `${label}-collapsed`);
+    }
+  }
+  for (const [locale, originals, expected] of [
+    ["zh-CN", false, "搜索「spring」· 命中 5 个块"], ["zh-CN", true, "搜索「spring」· 仅原文命中 5 条"],
+    ["en", false, "Search “spring” · 5 blocks"], ["en", true, "Search “spring” · 5 folded originals"],
+  ] as const) {
+    const view = await renderNotice(t, `${searchHeader("spring", 5, originals)}\n`, locale, "complete", false);
+    assert.equal(view.text(), expected);
+    assert.equal(view.buttons()[0].props.accessibilityLabel, expected);
+    await view.pressButton(0);
+    assert.ok(view.text().includes("spring"));
+  }
+});
+
+test("credential-hint search stays folded char-by-char across streaming LF, CRLF and blank-line prose with inline code", async (t) => {
+  const { findRenderer, parse } = setupSearch(t);
+  // Fictional synthetic credential-hint keywords only; labels omit query literals.
+  const streams = [
+    ["zh-LF-pwd", "zh-CN", "demo_password_field", false, "\n", "已向 `[garden]` 复查。"],
+    ["en-CRLF-passwd-orig", "en", "demo_passwd_cfg", true, "\r\n", "Checked `[garden]` notes."],
+    ["zh-blank-LF-zhpwd", "zh-CN", "示例密码配置", false, "\n\n", "已核对 `spring` 记录。"],
+    ["en-blank-CRLF-pwd", "en", "demo_password_field", false, "\r\n\r\n", "Checked `spring` logs."],
+  ] as const;
+  for (const [label, locale, query, originals, sep, body] of streams) {
+    await t.test(label, async (st) => {
+      const header = searchHeader(query, 5, originals);
+      const tail = sep + body;
+      const view = await renderPluginItem(st, "activity-notice", 1, parse(header, "streaming", `${label}@0`), locale, { platform: "web", findRenderer });
+      assertQueryHidden(view, query, `${label}@0`);
+      await view.pressButton(0);
+      assertQueryHidden(view, query, `${label}@0-details`);
+      let hadTrailing = false;
+      for (let i = 1; i <= tail.length; i++) {
+        const text = header + tail.slice(0, i);
+        const data = parse(text, i === tail.length ? "complete" : "streaming", `${label}@${i}`);
+        await view.updateData(data);
+        const mdNodes = view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+        assert.deepEqual(mdNodes.map((n) => n.props.children), data.trailingMarkdown ? [data.trailingMarkdown] : [], `${label}@${i} markdown`);
+        const isFirstBody = !hadTrailing && data.trailingMarkdown !== undefined;
+        hadTrailing ||= data.trailingMarkdown !== undefined;
+        if (view.buttons()[0].props["aria-expanded"] === false && (isFirstBody || i === tail.length || text.endsWith("`"))) {
+          await view.pressButton(0);
+        }
+        assertQueryHidden(view, query, `${label}@${i}`);
+      }
+      if (view.buttons()[0].props["aria-expanded"] === false) await view.pressButton(0);
+      await view.pressButton(1);
+      assertRawNode(view, header, 1);
+      assert.equal(view.text().split(query).length - 1, 1);
+    });
+  }
+});
+
+test("mixed activity search rejects unsafe, malformed, duplicate, cross-session, warning and truncated inputs, splitting single-line partial prose by phase", (t) => {
+  const { run, parse, findRenderer } = setupSearch(t);
+  const okBlocks = searchHeader("spring", 5, false);
+  const okOriginals = searchHeader("spring", 5, true);
+  const body = SEARCH_MIXED_ZH_SENTENCE;
+  const partialSingleLine = `${okBlocks}\n已向 \`[garden]\``;
+  assert.equal(run({ item: { type: "assistant_message", text: partialSingleLine }, phase: "complete" }), undefined);
+  assert.equal(parse(partialSingleLine, "streaming", "single-nl-partial").trailingMarkdown, "\n已向 `[garden]`");
+  const negatives = [
+    `Example:\n${okBlocks}\n\n${body}`, `回执示例：\n${okOriginals}\n\n${body}`,
+    `\`\`\`text\n${okBlocks}\n\`\`\`\n\n${body}`, `~~~\n${okBlocks}\n\n${body}`,
+    `> ${okBlocks}\n\n${body}`, `    ${okBlocks}\n\n${body}`, `\t${okOriginals}\n\n${body}`,
+    `Prefix ${okBlocks}\n\n${body}`, `Prefix text\n\n${okBlocks}\n\n${body}`,
+    `${okBlocks}\n\nError: upstream timeout.`, `${okBlocks}\n\nWarning: retry later.`,
+    `${okBlocks}\n\n错误：连接失败。`, `${okOriginals}\n\n告警：稍后重试。`,
+    `${okBlocks}\n\n⚠ pending`, `${okBlocks}\n\n[System Error] busy.`,
+    `${okBlocks}\n\n[acp-status]\nCOMPRESSED — 1 blocks | 1.0K original → 0.2K summary\n[/acp-status]`,
+    `---\n---\n${okBlocks}\n\n${body}`,
+    `${searchHeader("spring", 0, false)}\n\n${body}`, `${searchHeader("spring", 0, true)}\n\n${body}`,
+    `${searchHeader("   ", 5, false)}\n\n${body}`,
+    `🔍 [ACP] Found 5 block(s) for "spring" (session other-1):\n\n${body}`,
+    `${okBlocks.slice(0, -1)}\n\n${body}`, `${okBlocks}\r${body}`,
+    `${okBlocks}\nmore`, `${okBlocks}\nExtra trailing reply`,
+    `${okBlocks}\n\n\`\`\`text\n${body}`, `${okBlocks}\n\n> ${body}`,
+    `${okBlocks}\n\n    ${body}`, `${okBlocks}\n\n\`spring`,
+  ];
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const text of negatives) assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `${phase}: ${JSON.stringify(text)}`);
+    const dup = assertLosslessSequence(
+      run, findRenderer, `${okBlocks}\n\n${body}\n\n${okBlocks}`, phase,
+      ["activity-notice", "receipt-markdown", "activity-notice"],
+      "search + body + search",
+    );
+    assert.equal(dup[0].data.pendingSearch, true);
+    assert.equal(dup[2].data.pendingSearch, true);
+    assert.deepEqual(dup[1].data, { markdown: `\n\n${body}\n\n` });
+
+    const withComp = assertLosslessSequence(
+      run, findRenderer,
+      `${okBlocks}\n\n📦 [ACP] Compressed m00001–m00020 → 1 block(s), ~120 tokens saved.] folded at 2032-06-18 14:27:53`,
+      phase, ["activity-notice", "compression-notice"], "search + compression",
+    );
+    assert.equal(withComp[0].data.pendingSearch, true);
+
+    const withExpand = assertLosslessSequence(
+      run, findRenderer, `${okBlocks}\n\n📤 [ACP] Block b2 content — 48 item(s)`,
+      phase, ["activity-notice", "activity-notice"], "search + expand",
+    );
+    assert.equal(withExpand[0].data.pendingSearch, true);
+    assert.equal(withExpand[1].data.kind, "expand");
+
+    const emptyWithBody = assertLosslessSequence(
+      run, findRenderer, `${SEARCH_EMPTY_LINE}\n\n${body}`, phase,
+      ["activity-notice"], "search-empty + body",
+    );
+    assert.deepEqual(emptyWithBody[0].data, {
+      kind: "search-empty",
+      raw: SEARCH_EMPTY_LINE,
+      trailingMarkdown: `\n\n${body}`,
+    });
+  }
+});
+
+test("clean timestamped receipt folds before colon intro and compact narrative unordered bullets across LF, CRLF, leading LF, locale and phases", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const receiptZh = "📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved.] folded at 2039-07-04 10:15:28";
+  const receiptEn = "📦 [ACP] Compressed m92105–m92140, m92148–m92192 → 2 block(s), ~24680 tokens saved.] folded at 2039-07-04 11:22:35";
+  const introZh = "已安排花园值班（`garden`）完成今日检查：";
+  const item1Zh = "- 仅核对 `east` 的 **`spring-beds`** 苗床（`green`，记录 `#8` 和 `#9`），保持 `west` 完整。";
+  const item2Zh = "- 完成后回传 `garden_id`、`west` 的记录和温度。等待回报中。";
+  const introEn = "Scheduled garden duty (`garden`) to finish today's check:";
+  const item1En = "- Only check `east` **`spring-beds`** beds (`green`, records `#8` and `#9`), keeping `west` intact.";
+  const item2En = "- Return `garden_id`, `west` records, and temperature when done. Waiting for report.";
+
+  const positives = [
+    ["zh-LF", "zh-CN", "", receiptZh, "\n", [introZh, item1Zh, item2Zh]],
+    ["zh-leading-LF", "zh-CN", "\n", receiptZh, "\n", [introZh, item1Zh, item2Zh]],
+    ["zh-CRLF", "zh-CN", "", receiptZh, "\r\n", [introZh, item1Zh, item2Zh]],
+    ["zh-leading-CRLF", "zh-CN", "\r\n", receiptZh, "\r\n", [introZh, item1Zh, item2Zh]],
+    ["en-LF", "en", "", receiptEn, "\n", [introEn, item1En, item2En]],
+    ["en-leading-LF", "en", "\n", receiptEn, "\n", [introEn, item1En, item2En]],
+    ["en-CRLF", "en", "", receiptEn, "\r\n", [introEn, item1En, item2En]],
+    ["zh-spaced-control", "zh-CN", "", receiptZh, "\n", [introZh, "", item1Zh, item2Zh]],
+    ["zh-star-marker", "zh-CN", "", receiptZh, "\n", [introZh, item1Zh.replace(/^- /, "* "), item2Zh.replace(/^- /, "* ")]],
+    ["zh-plus-marker", "zh-CN", "", receiptZh, "\n", [introZh, item1Zh.replace(/^- /, "+ "), item2Zh.replace(/^- /, "+ ")]],
+  ] as const;
+
+  for (const [label, locale, leading, receipt, eol, bodyLines] of positives) {
+    const raw = leading + receipt;
+    const trailing = eol + bodyLines.join(eol);
+    const text = raw + trailing;
+    for (const phase of ["streaming", "complete"] as const) {
+      const out = run({ item: { type: "assistant_message", text }, phase });
+      assert.ok(out, `${label}@${phase} should fold`);
+      const data = out.items[0].data as CompressionNotice;
+      assert.equal(data.leadingMarkdown, undefined, `${label}@${phase} leadingMarkdown`);
+      assert.equal(data.raw, raw, `${label}@${phase} raw`);
+      assert.equal(data.trailingMarkdown, trailing, `${label}@${phase} trailingMarkdown`);
+      assert.equal((data.leadingMarkdown ?? "") + data.raw + (data.trailingMarkdown ?? ""), text, `${label}@${phase} lossless`);
+    }
+    if (label === "zh-LF" || label === "en-CRLF") {
+      await t.test(`${label}-render`, async (st) => {
+        const out = run({ item: { type: "assistant_message", text }, phase: "complete" })!;
+        const view = await renderPluginItem(st, "compression-notice", 1, out.items[0].data, locale, { platform: "web", findRenderer });
+        const mdNodes = view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+        assert.deepEqual(mdNodes.map((n) => n.props.children), [trailing]);
+        await view.pressButton(0);
+        await view.pressButton(1);
+        assertRawNode(view, receipt, 1);
+        await view.pressButton(1);
+        await view.pressButton(0);
+        assert.equal(view.buttons()[0].props["aria-expanded"], false);
+      });
+    }
+  }
+});
+
+test("compact unordered list folding preserves negative guards for short labels, incomplete items, warnings, syntax, duplicates and mixed structures", (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const receipt = "📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved.] folded at 2039-07-04 10:15:28";
+  const introZh = "已安排花园值班（`garden`）完成今日检查：";
+  const item1Zh = "- 仅核对 `east` 的 **`spring-beds`** 苗床（`green`，记录 `#8` 和 `#9`），保持 `west` 完整。";
+  const item2Zh = "- 完成后回传 `garden_id`、`west` 的记录和温度。等待回报中。";
+  const negatives = [
+    `${receipt}\nGarden beds:\n- Mint\n- Iris`,
+    `${receipt}\n已安排花园值班：\n- 核对\n- 回传`,
+    `${receipt}\nGarden check:\n- east\n- west`,
+    `${receipt}\n${introZh}\n${item1Zh}`,
+    `${receipt}\n${introZh}\n${item1Zh}\n- 完成后回传 \`garden_id\``,
+    `${receipt}\n${introZh}\n${item1Zh}\n${item2Zh}\n- 补充`,
+    `示例：\n${receipt}\n${introZh}\n${item1Zh}\n${item2Zh}`,
+    `Example:\n${receipt}\n${introZh}\n${item1Zh}\n${item2Zh}`,
+    `${receipt}\n${introZh}\n${item1Zh}\n- 告警：温度过高。`,
+    `${receipt}\n${introZh}\n${item1Zh}\n- Error: failed.`,
+    `${receipt}\n${introZh}\n${item1Zh}\n- 完成后回传 \`garden_id。`,
+    `${receipt}\n${introZh}\n- 仅核对 **spring-beds 苗床。\n${item2Zh}`,
+    `${receipt}\n${introZh}\n${item1Zh}\n- 完成后回传 [记录](https://example.test。`,
+    `📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved.\n${introZh}\n${item1Zh}\n${item2Zh}`,
+    `${receipt}\n${introZh}\n${item1Zh}\n${item2Zh.replace(/^- /, "* ")}`,
+    `${receipt}\n${introZh}\n- 仅核对：\n  1. 检查 \`east\`。`,
+    `${receipt}\n${introZh}\n> ${item1Zh}\n> ${item2Zh}`,
+    `📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved. Retained pinned range m92043–m92050 due to active summary budget.] folded at 2039-07-04 10:15:28\n${introZh}\n${item1Zh}\n${item2Zh}`,
+    `📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved. Skipped range m92043–m92050 (budget).] folded at 2039-07-04 10:15:28\n${introZh}\n${item1Zh}\n${item2Zh}`,
+    `📦 [ACP] Compressed m92001–m92042 → 1 block(s), ~18420 tokens saved. Excluded 2 message(s) carrying unrecoverable media (no stored bytes and no re-access handle in the message) from compression range — folding would destroy them permanently (billion-context#1188/#2609). Ref-based media (remote URL / file id) folds normally since #5620 with its handle recorded in the summary; inline images fold normally too and stay restorable via decompress({ imageRef }).] folded at 2039-07-04 10:15:28\n${introZh}\n${item1Zh}\n${item2Zh}`,
+  ];
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const text of negatives) {
+      assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `${phase}: ${JSON.stringify(text)}`);
+    }
+    const items = assertLosslessSequence(
+      run, findRenderer, `${receipt}\n${receipt}\n${introZh}\n${item1Zh}\n${item2Zh}`, phase,
+      ["compression-notice", "compression-notice", "receipt-markdown"],
+      "duplicate compact receipt before unordered list",
+    );
+    assert.deepEqual(items[2].data, { markdown: `\n${introZh}\n${item1Zh}\n${item2Zh}` });
+  }
+});
+
+const ESTIMATE_LOW_NOTE =
+  "NOTE: the token figures in the report above are local estimates and run well below what upstream actually bills "
+  + "(tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; "
+  + "use the breakdown only to locate what to compress.";
+
+const HEAVY_BILLED_LINE = "BILLED INPUT (upstream usage): 54500 tok · est-view total 60000 tok · ratio 0.9×";
+
+test("overview billing NOTE folds inside the existing card with localized guidance, preserved metadata and lossless raw round-trip", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+
+  const cases = [
+    {
+      id: "upstream-header-LF-1.5",
+      text: `📊 [ACP] acp_status result:\n${heavyOverview.replace(HEAVY_BILLED_LINE, `BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`)}`,
+      bounded: false,
+      estimateLow: true as const,
+      input: 90000,
+      inputFmt: "90,000",
+      ratio: "1.5×",
+      ageMinutes: undefined as number | undefined,
+      render: true,
+      locales: ["zh-CN", "en"] as const,
+    },
+    {
+      id: "upstream-header-CRLF-1.5",
+      text: `📊 [ACP] acp_status result:\n${heavyOverview.replace(HEAVY_BILLED_LINE, `BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`)}`.replaceAll("\n", "\r\n"),
+      bounded: false,
+      estimateLow: true as const,
+      input: 90000,
+      inputFmt: "90,000",
+      ratio: "1.5×",
+      ageMinutes: undefined as number | undefined,
+      render: false,
+      locales: ["zh-CN", "en"] as const,
+    },
+    {
+      id: "upstream-no-header-measured-2m-LF",
+      text: heavyOverview.replace(HEAVY_BILLED_LINE, `BILLED INPUT (upstream usage): 96000 tok, measured 2m ago · est-view total 60000 tok · ratio 1.6×\n${ESTIMATE_LOW_NOTE}`),
+      bounded: false,
+      estimateLow: true as const,
+      input: 96000,
+      inputFmt: "96,000",
+      ratio: "1.6×",
+      ageMinutes: 2,
+      render: false,
+      locales: ["zh-CN", "en"] as const,
+    },
+    {
+      id: "bounded-header-measured-12m-CRLF",
+      text: `📊 [ACP] acp_status result:\n${heavyOverview.replace(HEAVY_BILLED_LINE, `BILLED INPUT (overflow arm (bounded)): 93000 tok, measured 12m ago · est-view total 60000 tok · ratio 1.6×\n${ESTIMATE_LOW_NOTE}`)}`.replaceAll("\n", "\r\n"),
+      bounded: true,
+      estimateLow: true as const,
+      input: 93000,
+      inputFmt: "93,000",
+      ratio: "1.6×",
+      ageMinutes: 12,
+      render: true,
+      locales: ["zh-CN", "en"] as const,
+    },
+    {
+      id: "no-note-control-LF",
+      text: `📊 [ACP] acp_status result:\n${heavyOverview.replace(HEAVY_BILLED_LINE, "BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok · ratio 1.5×")}`,
+      bounded: false,
+      estimateLow: undefined,
+      input: 90000,
+      inputFmt: "90,000",
+      ratio: "1.5×",
+      ageMinutes: undefined as number | undefined,
+      render: true,
+      locales: ["zh-CN", "en"] as const,
+    },
+  ];
+
+  for (const spec of cases) {
+    for (const phase of ["streaming", "complete"] as const) {
+      const out = run({ item: { type: "assistant_message", text: spec.text }, phase });
+      assert.ok(out && out.items.length === 1, `${spec.id}@${phase} should fold into one overview item`);
+      const [item] = out.items;
+      assert.equal(item.kind, "overview-notice", `${spec.id}@${phase} kind`);
+      const data = item.data as OverviewNotice;
+      assert.equal(data.raw, spec.text, `${spec.id}@${phase} lossless raw`);
+      assert.ok(data.billed, `${spec.id}@${phase} billed present`);
+      assert.equal(data.billed.input, spec.input, `${spec.id}@${phase} billed.input`);
+      assert.equal(data.billed.estimated, 60000, `${spec.id}@${phase} billed.estimated`);
+      assert.equal(data.billed.ratio, spec.ratio, `${spec.id}@${phase} billed.ratio`);
+      assert.equal(data.billed.bounded, spec.bounded, `${spec.id}@${phase} billed.bounded`);
+      assert.equal(data.billed.ageMinutes, spec.ageMinutes, `${spec.id}@${phase} billed.ageMinutes`);
+      if (spec.estimateLow) {
+        assert.equal(data.billed.estimateLow, true, `${spec.id}@${phase} estimateLow flag`);
+      } else {
+        assert.equal("estimateLow" in data.billed, false, `${spec.id}@${phase} estimateLow omitted when NOTE absent`);
+      }
+      assert.equal(data.nativeCompaction?.pendingRebase, false, `${spec.id}@${phase} nativeCompaction retained`);
+      assert.equal(data.ranges?.total, 3, `${spec.id}@${phase} ranges retained`);
+      assert.equal(data.storage, "sqlite", `${spec.id}@${phase} storage retained`);
+      assert.equal(data.pckOff, true, `${spec.id}@${phase} pckOff retained`);
+    }
+
+    if (spec.render) {
+      for (const locale of spec.locales) {
+        const en = locale === "en";
+        await t.test(`${spec.id}-${locale}`, async (st) => {
+          const out = run({ item: { type: "assistant_message", text: spec.text }, phase: "complete" })!;
+          const view = await renderPluginItem(st, "overview-notice", 1, out.items[0].data, locale, { platform: "web", findRenderer });
+          const title = view.text();
+          const [header] = view.buttons();
+          assert.equal(header.props["aria-expanded"], false);
+          assert.match(title, en ? /Native compaction/ : /原生压缩/);
+          assert.match(title, en ? /Synced/ : /已同步/);
+          assert.match(header.props.accessibilityLabel, new RegExp(spec.inputFmt));
+          assert.match(header.props.accessibilityLabel, en ? /3 compressible ranges/ : /3 段可压缩/);
+          assert.doesNotMatch(title, /NOTE:|tokenizer-dependent|CJK-heavy|本地估算偏低|The local estimate is low|\[acp-status\]/);
+          assert.doesNotMatch(header.props.accessibilityLabel, /NOTE:|tokenizer-dependent|CJK-heavy|本地估算偏低|The local estimate is low/);
+
+          await view.pressButton(0);
+          const details = view.text().slice(title.length);
+          const billedPrefix = spec.bounded
+            ? (en ? "Overflow est. \\(bounded\\)" : "溢出估算（上限）")
+            : (en ? "Upstream billed" : "上游计费输入");
+          assert.match(details, new RegExp(`${billedPrefix}${spec.inputFmt}`));
+          assert.match(details, en ? /Local estimate60,000/ : /本地估算60,000/);
+          if (spec.ageMinutes !== undefined) {
+            assert.match(details, en ? new RegExp(`measured ${spec.ageMinutes}m ago`) : new RegExp(`${spec.ageMinutes} 分钟前测量`));
+          }
+          assert.doesNotMatch(details, /NOTE:|tokenizer-dependent|CJK-heavy/);
+
+          const upstreamMsg = en
+            ? "The local estimate is low. Use upstream billed usage to assess context pressure."
+            : "本地估算偏低，请按上游计费用量判断上下文压力。";
+          const boundedMsg = en
+            ? "The local estimate is low. Use the upper bound on upstream usage to assess context pressure."
+            : "本地估算偏低，请按上游用量上界判断上下文压力。";
+          if (!spec.estimateLow) {
+            assert.equal(details.includes(upstreamMsg), false);
+            assert.equal(details.includes(boundedMsg), false);
+          } else if (spec.bounded) {
+            assert.equal(details.includes(boundedMsg), true);
+            assert.equal(details.includes(upstreamMsg), false);
+          } else {
+            assert.equal(details.includes(upstreamMsg), true);
+            assert.equal(details.includes(boundedMsg), false);
+          }
+
+          await view.pressButton(1);
+          assertRawNode(view, spec.text, 1);
+          await view.pressButton(1);
+          await view.pressButton(0);
+          assert.equal(view.buttons()[0].props["aria-expanded"], false);
+        });
+      }
+    }
+  }
+});
+
+test("overview billing NOTE rejects partial, rewritten, standalone, detached, duplicate, unknown, error, mixed and invalid ratio cases", (t) => {
+  const { transformer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const baseLine = "BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok · ratio 1.5×";
+  const withBilled = (replacement: string) => heavyOverview.replace(HEAVY_BILLED_LINE, replacement);
+
+  const negatives = [
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE.slice(0, -1)}`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE.split(". ")[0]}.`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE.replace("well below", "below")}`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE.replace("CJK-heavy", "mixed")}`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE.replace("NOTE:", "note:")}`),
+    withBilled(`${baseLine}\n ${ESTIMATE_LOW_NOTE}`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE} `),
+    withBilled(`${baseLine} \n${ESTIMATE_LOW_NOTE}`),
+    withBilled(ESTIMATE_LOW_NOTE),
+    withBilled(`${baseLine}\n\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE}\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`${baseLine}\nNOTE: synthetic extra remark.`),
+    withBilled(`${baseLine}\nERROR: billing telemetry unavailable.`),
+    `Intro prose\n${withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE}`)}`,
+    `${withBilled(`${baseLine}\n${ESTIMATE_LOW_NOTE}`)}\nTrailing prose`,
+    withBilled(`BILLED INPUT (upstream usage): 90000 tok\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 90000 tok · est-view total 0 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 14900 tok · est-view total 10000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 89999 tok · est-view total 60000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 90000 tok · est-view total 60000 tok · ratio 1.6×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 93000 tok · est-view total 60000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`BILLED INPUT (upstream usage): 90000 tok, measured 1m ago · est-view total 60000 tok · ratio 1.5×\n${ESTIMATE_LOW_NOTE}`),
+    withBilled(`${baseLine}`).replace(startedHeavy, `${startedHeavy}\n${ESTIMATE_LOW_NOTE}`),
+    sampleOverview.replace(
+      "BILLED INPUT (upstream usage): 21457 tok · est-view total 1325700 tok · ratio 0.0×",
+      `BILLED INPUT (upstream usage): 21457 tok · est-view total 1325700 tok · ratio 0.0×\n${ESTIMATE_LOW_NOTE}`,
+    ),
+  ];
+
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const text of negatives) {
+      assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `${phase}: ${JSON.stringify(text)}`);
+    }
+  }
+});
+
+type SearchBatchEntry = { count: number; originals: boolean };
+type SearchBatchData = {
+  kind: "search-batch";
+  raw: string;
+  entries: SearchBatchEntry[];
+  trailingMarkdown?: string;
+};
+
+const batchSummary = (locale: string, count: number) =>
+  locale.startsWith("zh") ? `搜索 · ${count} 次` : `Search · ${count} searches`;
+
+// Fictional synthetic credential-hint query literals only.
+const BATCH_PWD_QUERY = "fake_password_fixture_batch";
+const BATCH_PASSWD_QUERY = "fake_passwd_entry_batch";
+const BATCH_ZH_PWD_QUERY = "示例密码占位词_批次";
+
+function setupSearchBatch(t: TestContext) {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const schema = findRenderer("activity-notice", 1).schema;
+  const parseBatch = (text: string, phase: "streaming" | "complete", label: string): SearchBatchData => {
+    const result = run({ item: { type: "assistant_message", text }, phase });
+    assert.ok(result && result.items.length === 1, `${label} (${phase}) did not emit one item`);
+    const [item] = result.items;
+    assert.ok(item.type === "plugin" && item.kind === "activity-notice" && item.version === 1, `${label} (${phase}) kind`);
+    const parsed = schema.parse(item.data) as Record<string, unknown>;
+    assert.equal(parsed.kind, "search-batch", `${label} (${phase}) subKind`);
+    const expectedKeys = parsed.trailingMarkdown === undefined
+      ? ["entries", "kind", "raw"]
+      : ["entries", "kind", "raw", "trailingMarkdown"];
+    assert.deepEqual(Object.keys(parsed).sort(), expectedKeys, `${label} (${phase}) keys`);
+    const entries = parsed.entries as Record<string, unknown>[];
+    for (const entry of entries) {
+      assert.deepEqual(Object.keys(entry).sort(), ["count", "originals"], `${label} (${phase}) entry keys`);
+    }
+    const data = parsed as unknown as SearchBatchData;
+    assert.equal(data.raw + (data.trailingMarkdown ?? ""), text, `${label} (${phase}) lossless`);
+    if (data.trailingMarkdown !== undefined) {
+      assert.match(data.trailingMarkdown, /^\r?\n/, `${label} (${phase}) trailing starts with newline`);
+    }
+    return data;
+  };
+  return { run, schema, findRenderer, parseBatch };
+}
+
+function assertQueriesHidden(view: SearchView, queries: readonly string[], label: string) {
+  const rendered = view.text();
+  for (const query of queries) {
+    assert.equal(rendered.includes(query), false, `${label}: query visible outside raw`);
+    for (const button of view.buttons()) {
+      assert.equal(String(button.props.accessibilityLabel ?? "").includes(query), false, `${label}: query in aria-label`);
+    }
+  }
+}
+
+function assertBatchDetailsOrder(detailsText: string, entries: readonly SearchBatchEntry[], locale: string, label: string) {
+  let cursor = 0;
+  const isZh = locale.startsWith("zh");
+  for (const [idx, entry] of entries.entries()) {
+    const countLabel = entry.count.toLocaleString(locale);
+    const pattern = entry.originals
+      ? (isZh
+        ? new RegExp(`${countLabel}\\s*条`)
+        : new RegExp(`${countLabel}\\s+(?:folded\\s+)?original${entry.count === 1 ? "(?!s)" : "s"}`, "i"))
+      : (isZh
+        ? new RegExp(`${countLabel}\\s*个(?:摘要)?块`)
+        : new RegExp(`${countLabel}\\s+(?:summary\\s+)?block${entry.count === 1 ? "(?!s)" : "s"}`, "i"));
+    const match = pattern.exec(detailsText.slice(cursor));
+    assert.ok(match, `${label}: missing ordered detail for entry ${idx} (${entry.count}, originals=${entry.originals}) in ${JSON.stringify(detailsText)}`);
+    cursor += match.index + match[0].length;
+    if (entry.originals) {
+      const segment = detailsText.slice(Math.max(0, cursor - match[0].length - 12), cursor + 12);
+      assert.match(segment, isZh ? /原文/ : /original/i, `${label}: entry ${idx} must indicate originals`);
+    }
+  }
+}
+
+test("search-batch parses consecutive search headers across LF/CRLF, separators, duplicates, mixed originals, 3 entries and trailing Markdown", (t) => {
+  const { schema, parseBatch } = setupSearchBatch(t);
+  const h1 = searchHeader("garden/spring-notes", 5, false);
+  const h2Pwd = searchHeader(BATCH_PWD_QUERY, 5, false);
+  const h2Orig = searchHeader(BATCH_PASSWD_QUERY, 1, true);
+  const h3 = searchHeader("garden/autumn-notes", 12, false);
+
+  // Exact user-feedback shape: leading LF + H1 + LF LF + H2 + LF (no body, keeps trailing LF)
+  const feedbackShape = `\n${h1}\n\n${h2Pwd}\n`;
+  for (const phase of ["streaming", "complete"] as const) {
+    assert.deepEqual(parseBatch(feedbackShape, phase, "feedback-shape"), {
+      kind: "search-batch",
+      raw: feedbackShape,
+      entries: [{ count: 5, originals: false }, { count: 5, originals: false }],
+    });
+  }
+
+  // Migrated from old conflicting negative case: consecutive blocks + originals followed by valid Markdown
+  const migratedOldNegative = `${searchHeader("spring", 5, false)}\n${searchHeader("spring", 5, true)}\n\n${SEARCH_MIXED_ZH_SENTENCE}`;
+  for (const phase of ["streaming", "complete"] as const) {
+    const parsed = parseBatch(migratedOldNegative, phase, "migrated-old-negative");
+    assert.equal(parsed.raw, `${searchHeader("spring", 5, false)}\n${searchHeader("spring", 5, true)}`);
+    assert.equal(parsed.trailingMarkdown, `\n\n${SEARCH_MIXED_ZH_SENTENCE}`);
+    assert.deepEqual(parsed.entries, [{ count: 5, originals: false }, { count: 5, originals: true }]);
+  }
+
+  const variants: Array<{ label: string; text: string; raw: string; trailingMarkdown?: string; entries: SearchBatchEntry[] }> = [
+    { label: "LF-single-no-end-nl", text: `${h1}\n${h2Pwd}`, raw: `${h1}\n${h2Pwd}`, entries: [{ count: 5, originals: false }, { count: 5, originals: false }] },
+    { label: "LF-blank-trailing-nl2", text: `\n${h1}\n\n${h2Orig}\n\n`, raw: `\n${h1}\n\n${h2Orig}\n\n`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }] },
+    { label: "LF-ws-blank-line", text: `${h1}\n \n${h2Orig}\n`, raw: `${h1}\n \n${h2Orig}\n`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }] },
+    { label: "CRLF-single-trailing", text: `\r\n${h1}\r\n${h2Pwd}\r\n`, raw: `\r\n${h1}\r\n${h2Pwd}\r\n`, entries: [{ count: 5, originals: false }, { count: 5, originals: false }] },
+    { label: "CRLF-blank-dash-prefix", text: `\r\n---\r\n\r\n${h1}\r\n\r\n${h2Orig}\r\n`, raw: `\r\n---\r\n\r\n${h1}\r\n\r\n${h2Orig}\r\n`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }] },
+    { label: "LF-ws-dash-prefix", text: `  \n\t\n---\t\n \n${h1}\n\n${h2Pwd}\n`, raw: `  \n\t\n---\t\n \n${h1}\n\n${h2Pwd}\n`, entries: [{ count: 5, originals: false }, { count: 5, originals: false }] },
+    { label: "duplicate-identical-query", text: `\n${h1}\n\n${h1}\n`, raw: `\n${h1}\n\n${h1}\n`, entries: [{ count: 5, originals: false }, { count: 5, originals: false }] },
+    { label: "duplicate-query-mixed-orig", text: `${h1}\n${searchHeader("garden/spring-notes", 2, true)}\n`, raw: `${h1}\n${searchHeader("garden/spring-notes", 2, true)}\n`, entries: [{ count: 5, originals: false }, { count: 2, originals: true }] },
+    { label: "both-originals", text: `${searchHeader("iris", 3, true)}\n\n${searchHeader(BATCH_ZH_PWD_QUERY, 1, true)}\n`, raw: `${searchHeader("iris", 3, true)}\n\n${searchHeader(BATCH_ZH_PWD_QUERY, 1, true)}\n`, entries: [{ count: 3, originals: true }, { count: 1, originals: true }] },
+    { label: "three-mixed-entries-LF", text: `\n---\n\n${h1}\n\n${h2Orig}\n${h3}\n`, raw: `\n---\n\n${h1}\n\n${h2Orig}\n${h3}\n`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }, { count: 12, originals: false }] },
+    { label: "trailing-blank-zh-LF", text: `\n${h1}\n\n${h2Pwd}\n\n${SEARCH_MIXED_ZH_SENTENCE}`, raw: `\n${h1}\n\n${h2Pwd}`, trailingMarkdown: `\n\n${SEARCH_MIXED_ZH_SENTENCE}`, entries: [{ count: 5, originals: false }, { count: 5, originals: false }] },
+    { label: "trailing-single-en-CRLF", text: `\r\n---\r\n\r\n${h1}\r\n\r\n${h2Orig}\r\n${SEARCH_MIXED_EN_SENTENCE}`, raw: `\r\n---\r\n\r\n${h1}\r\n\r\n${h2Orig}`, trailingMarkdown: `\r\n${SEARCH_MIXED_EN_SENTENCE}`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }] },
+    { label: "three-trailing-multi-para-LF", text: `${h1}\n${h2Orig}\n\n${h3}\n\n${SEARCH_MIXED_ZH_SENTENCE}\n\n后续记录已更新。`, raw: `${h1}\n${h2Orig}\n\n${h3}`, trailingMarkdown: `\n\n${SEARCH_MIXED_ZH_SENTENCE}\n\n后续记录已更新。`, entries: [{ count: 5, originals: false }, { count: 1, originals: true }, { count: 12, originals: false }] },
+  ];
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const v of variants) {
+      const parsed = parseBatch(v.text, phase, v.label);
+      const expected: SearchBatchData = {
+        kind: "search-batch",
+        raw: v.raw,
+        entries: v.entries,
+        ...(v.trailingMarkdown !== undefined ? { trailingMarkdown: v.trailingMarkdown } : {}),
+      };
+      assert.deepEqual(parsed, expected, `${v.label} (${phase})`);
+    }
+  }
+
+  // Schema boundary checks
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: h1, entries: [] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: h1, entries: [{ count: 5, originals: false }] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: `${h1}\n${h2Pwd}`, entries: [{ count: 0, originals: false }, { count: 2, originals: false }] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: `${h1}\n${h2Pwd}`, entries: [{ count: -1, originals: false }, { count: 2, originals: false }] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: `${h1}\n${h2Pwd}`, entries: [{ count: 1.5, originals: false }, { count: 2, originals: false }] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: `${h1}\n${h2Pwd}`, entries: [{ count: 5, originals: "false" }, { count: 2, originals: false }] }).success, false);
+  assert.equal(schema.safeParse({ kind: "search-batch", raw: `${h1}\n${h2Pwd}`, entries: [{ count: 5, originals: false }, { count: 2, originals: false }], trailingMarkdown: 42 }).success, false);
+  const extraQueryCheck = schema.safeParse({
+    kind: "search-batch",
+    raw: `${h1}\n${h2Pwd}`,
+    entries: [{ count: 5, originals: false, query: BATCH_PWD_QUERY }, { count: 2, originals: true }],
+  });
+  if (extraQueryCheck.success) {
+    const parsedEntries = (extraQueryCheck.data as { entries: Record<string, unknown>[] }).entries;
+    assert.deepEqual(parsedEntries.map((e) => Object.keys(e).sort()), [["count", "originals"], ["count", "originals"]]);
+  }
+});
+
+test("search-batch renders single card without summing counts or leaking queries, orders details, renders Markdown once outside card, and round-trips raw", async (t) => {
+  const { findRenderer, parseBatch } = setupSearchBatch(t);
+  const q1 = "garden/spring-notes";
+  const q2 = BATCH_PWD_QUERY;
+  const q3 = "garden/autumn-notes";
+  const h1 = searchHeader(q1, 5, false);
+  const h2 = searchHeader(q2, 5, false);
+  const h2Orig = searchHeader(BATCH_PASSWD_QUERY, 1, true);
+  const h3 = searchHeader(q3, 12, false);
+
+  const scenarios = [
+    {
+      label: "feedback-no-body",
+      input: `\n${h1}\n\n${h2}\n`,
+      queries: [q1, q2],
+      entries: [{ count: 5, originals: false }, { count: 5, originals: false }],
+      trailing: undefined as string | undefined,
+    },
+    {
+      label: "three-mixed-with-body-CRLF",
+      input: `\r\n---\r\n\r\n${h1}\r\n\r\n${h2Orig}\r\n${h3}\r\n\r\n${SEARCH_MIXED_ZH_SENTENCE}`,
+      queries: [q1, BATCH_PASSWD_QUERY, q3],
+      entries: [{ count: 5, originals: false }, { count: 1, originals: true }, { count: 12, originals: false }],
+      trailing: `\r\n\r\n${SEARCH_MIXED_ZH_SENTENCE}`,
+    },
+  ];
+
+  for (const s of scenarios) {
+    const totalBlocks = s.entries.reduce((acc, e) => acc + e.count, 0);
+    for (const [locale, compact, light, platform, omitFontSize] of [
+      ["zh-CN", true, true, "web", false],
+      ["zh-CN", false, false, "web", false],
+      ["en", true, false, "ios", true],
+      ["en", false, true, "web", false],
+    ] as const) {
+      const tag = `${s.label}-${locale}-${compact ? "narrow" : "wide"}-${light ? "light" : "dark"}`;
+      const body = s.trailing
+        ? (locale === "en" ? s.trailing.replace(SEARCH_MIXED_ZH_SENTENCE, SEARCH_MIXED_EN_SENTENCE) : s.trailing)
+        : undefined;
+      const fullInput = body ? s.input.slice(0, -s.trailing!.length) + body : s.input;
+      const data = parseBatch(fullInput, "complete", tag);
+      const expectedSummary = batchSummary(locale, s.entries.length);
+      const rawTrimmed = data.raw.trim();
+      const showRawLabel = locale === "en" ? "Show original notice" : "查看原始通知";
+      const hideRawLabel = locale === "en" ? "Hide original notice" : "收起原始通知";
+      const view = await renderPluginItem(t, "activity-notice", 1, data, locale, {
+        compact, light, platform, omitFontSize, findRenderer,
+      });
+
+      const checkBody = () => {
+        const mdNodes = view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+        assert.deepEqual(mdNodes.map((n) => n.props.children), body ? [body] : [], `${tag} markdown nodes`);
+        const header = view.buttons()[0];
+        assert.equal(header.parent!.findAll((n) => String(n.type) === "SdkMarkdown").length, 0, `${tag} markdown inside card`);
+        if (body && platform === "web") {
+          const wraps = view.tree.root.findAll((n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere");
+          assert.equal(wraps.length, 1, `${tag} web wrap`);
+          assert.equal(mdNodes[0].parent, wraps[0], `${tag} markdown parent`);
+        }
+      };
+
+      for (const [press, expanded, showRaw] of [[null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false]] as const) {
+        if (press !== null) await view.pressButton(press);
+        checkBody();
+        const [header, toggle] = view.buttons();
+        assert.equal(view.buttons().length, expanded ? 2 : 1, `${tag} button count`);
+        assert.equal(header.props["aria-expanded"], expanded, `${tag} header expanded`);
+        assert.equal(header.props.accessibilityState.expanded, expanded, `${tag} a11y expanded`);
+        assert.equal(header.props.accessibilityLabel, expectedSummary, `${tag} aria-label`);
+        assert.equal(header.findAll((n) => n.props.numberOfLines === 1).length, 1, `${tag} singleLine`);
+        assert.deepEqual(
+          header.findAll((n) => String(n.type) === "Icon").map((n) => n.props.name),
+          ["Search", expanded ? "ChevronDown" : "ChevronRight"],
+          `${tag} icons`,
+        );
+
+        const rendered = view.text();
+        assert.ok(rendered.startsWith(expectedSummary), `${tag} starts with summary`);
+        assert.equal(rendered.includes(String(totalBlocks)), false, `${tag} must not sum block counts (${totalBlocks})`);
+        if (body) {
+          assert.ok(rendered.endsWith(body), `${tag} ends with body`);
+          assert.equal(rendered.split(body).length - 1, 1, `${tag} body rendered once`);
+        }
+        if (!expanded) {
+          assert.equal(rendered, expectedSummary + (body ?? ""), `${tag} collapsed text`);
+          assertQueriesHidden(view, s.queries, `${tag}-closed`);
+        } else {
+          assert.equal(toggle.props["aria-expanded"], showRaw, `${tag} raw toggle expanded`);
+          assert.equal(toggle.props.accessibilityLabel, showRaw ? hideRawLabel : showRawLabel, `${tag} raw toggle label`);
+          assertRawNode(view, rawTrimmed, Number(showRaw));
+          if (!showRaw) {
+            assertQueriesHidden(view, s.queries, `${tag}-details`);
+            assert.equal(rendered.includes(locale === "en" ? "Query" : "查询"), false, `${tag} must omit query label`);
+          } else {
+            for (const q of s.queries) {
+              assert.equal(rendered.split(q).length - 1, 1, `${tag} query ${q} visible once in raw`);
+            }
+          }
+          const detailsSlice = rendered.slice(expectedSummary.length, body ? rendered.length - body.length : undefined);
+          assertBatchDetailsOrder(detailsSlice, s.entries, locale, `${tag}-details-${showRaw}`);
+        }
+      }
+    }
+  }
+
+  // Live transition from single search -> 2-entry batch -> 3-entry batch + trailing Markdown
+  const view = await renderPluginItem(t, "activity-notice", 1, {
+    kind: "search", raw: h1, query: q1, count: 5, originals: false,
+  }, "zh-CN", { platform: "web", findRenderer });
+  assert.equal(view.text(), `搜索「${q1}」· 命中 5 个块`);
+  await view.updateData(parseBatch(`${h1}\n\n${h2}\n`, "streaming", "grow-2"));
+  assert.equal(view.text(), "搜索 · 2 次");
+  assertQueriesHidden(view, [q1, q2], "grow-2");
+  await view.updateData(parseBatch(`${h1}\n\n${h2Orig}\n${h3}\n\n${SEARCH_MIXED_ZH_SENTENCE}`, "complete", "grow-3"));
+  assert.equal(view.text(), `搜索 · 3 次\n\n${SEARCH_MIXED_ZH_SENTENCE}`);
+  assertQueriesHidden(view, [q1, BATCH_PASSWD_QUERY, q3], "grow-3");
+});
+
+test("search-batch hides strict trailing header prefixes char-by-char while streaming without inflating count and rejects truncated headers on complete", async (t) => {
+  const { run, schema, findRenderer } = setupSearchBatch(t);
+  const h1 = searchHeader("garden/spring-notes", 5, false);
+  const h2Pwd = searchHeader(BATCH_PWD_QUERY, 5, false);
+  const h2Orig = searchHeader(BATCH_PASSWD_QUERY, 2, true);
+  const h3ZhPwd = searchHeader(BATCH_ZH_PWD_QUERY, 4, false);
+
+  const cases = [
+    {
+      label: "h1-then-growing-h2-pwd-LF",
+      locale: "zh-CN",
+      prefix: `\n${h1}\n\n`,
+      growing: h2Pwd,
+      strictStart: '🔍 [ACP] Found 5 block(s) for "',
+      expectedCompleteCount: 1,
+      firstOrdinaryQuery: "garden/spring-notes",
+      alwaysHiddenQueries: [BATCH_PWD_QUERY],
+      strictHiddenQueries: ["garden/spring-notes", BATCH_PWD_QUERY],
+      finalSuffix: "\n",
+      expectedFinalEntries: [{ count: 5, originals: false }, { count: 5, originals: false }],
+      trailing: undefined as string | undefined,
+    },
+    {
+      label: "h1-then-growing-h2-orig-passwd-CRLF",
+      locale: "en",
+      prefix: `${h1}\r\n`,
+      growing: h2Orig,
+      strictStart: '🔍 [ACP] Found 0 summary block(s) for "',
+      expectedCompleteCount: 1,
+      firstOrdinaryQuery: "garden/spring-notes",
+      alwaysHiddenQueries: [BATCH_PASSWD_QUERY],
+      strictHiddenQueries: ["garden/spring-notes", BATCH_PASSWD_QUERY],
+      finalSuffix: "\r\n",
+      expectedFinalEntries: [{ count: 5, originals: false }, { count: 2, originals: true }],
+      trailing: undefined as string | undefined,
+    },
+    {
+      label: "h1-h2-then-growing-h3-zhpwd-with-body",
+      locale: "zh-CN",
+      prefix: `\n${h1}\n\n${h2Orig}\n`,
+      growing: h3ZhPwd,
+      strictStart: '🔍 [ACP] Found 4 block(s) for "',
+      expectedCompleteCount: 2,
+      firstOrdinaryQuery: null as string | null,
+      alwaysHiddenQueries: ["garden/spring-notes", BATCH_PASSWD_QUERY, BATCH_ZH_PWD_QUERY],
+      strictHiddenQueries: ["garden/spring-notes", BATCH_PASSWD_QUERY, BATCH_ZH_PWD_QUERY],
+      finalSuffix: `\n\n${SEARCH_MIXED_ZH_SENTENCE}`,
+      expectedFinalEntries: [{ count: 5, originals: false }, { count: 2, originals: true }, { count: 4, originals: false }],
+      trailing: `\n\n${SEARCH_MIXED_ZH_SENTENCE}`,
+    },
+  ];
+
+  for (const c of cases) {
+    await t.test(c.label, async (st) => {
+      const chars = Array.from(c.growing);
+      let seenMatchedInStrict = false;
+      const initial = run({ item: { type: "assistant_message", text: c.prefix }, phase: "streaming" });
+      assert.ok(initial && initial.items.length === 1, `${c.label} initial prefix must fold`);
+      const view = await renderPluginItem(
+        st,
+        "activity-notice",
+        1,
+        schema.parse(initial.items[0].data),
+        c.locale,
+        { platform: "web", compact: true, findRenderer },
+      );
+      // Preserve standalone ordinary single-search display before the 2nd header prefix starts
+      // (compact summary may clip long queries, so check the full header accessibilityLabel).
+      if (c.firstOrdinaryQuery) {
+        assert.equal(
+          String(view.buttons()[0].props.accessibilityLabel ?? "").includes(c.firstOrdinaryQuery),
+          true,
+          `${c.label} standalone first search must keep query`,
+        );
+      }
+
+      for (let i = 1; i < chars.length; i++) {
+        const partial = chars.slice(0, i).join("");
+        const text = c.prefix + partial;
+        // Complete phase MUST NEVER mis-fold a truncated trailing search header
+        assert.equal(
+          run({ item: { type: "assistant_message", text }, phase: "complete" }),
+          undefined,
+          `${c.label}@${i} complete must reject truncated header`,
+        );
+
+        const streaming = run({ item: { type: "assistant_message", text }, phase: "streaming" });
+        const inStrictPrefix = partial.startsWith(c.strictStart);
+        if (inStrictPrefix) {
+          assert.ok(streaming && streaming.items.length === 1, `${c.label}@${i} streaming must fold strict prefix`);
+          seenMatchedInStrict = true;
+        } else if (seenMatchedInStrict) {
+          assert.fail(`${c.label}@${i} regressed after strict prefix`);
+        }
+
+        if (streaming) {
+          const [item] = streaming.items;
+          assert.equal(item.kind, "activity-notice");
+          assert.equal(item.version, 1);
+          const data = schema.parse(item.data) as { kind: string; raw: string; trailingMarkdown?: string; entries?: SearchBatchEntry[] };
+          assert.equal(data.trailingMarkdown, undefined, `${c.label}@${i} must not put partial header in trailingMarkdown`);
+          assert.equal(data.raw, text, `${c.label}@${i} must preserve raw losslessly`);
+          if (c.expectedCompleteCount === 1) {
+            assert.equal(data.kind, "search", `${c.label}@${i} must not inflate to search-batch`);
+          } else {
+            assert.equal(data.kind, "search-batch", `${c.label}@${i} stays search-batch`);
+            assert.equal(data.entries?.length, c.expectedCompleteCount, `${c.label}@${i} must not inflate entry count`);
+          }
+          const hidden = inStrictPrefix ? c.strictHiddenQueries : c.alwaysHiddenQueries;
+          await view.updateData(data);
+          assertQueriesHidden(view, hidden, `${c.label}@${i}-closed`);
+          await view.pressButton(0);
+          assertQueriesHidden(view, hidden, `${c.label}@${i}-details`);
+          await view.pressButton(0);
+        }
+      }
+
+      // Closing colon completes the header
+      const completedText = c.prefix + c.growing + c.finalSuffix;
+      for (const phase of ["streaming", "complete"] as const) {
+        const finalOut = run({ item: { type: "assistant_message", text: completedText }, phase });
+        assert.ok(finalOut && finalOut.items.length === 1, `${c.label} final ${phase}`);
+        const finalData = schema.parse(finalOut.items[0].data) as SearchBatchData;
+        assert.equal(finalData.kind, "search-batch");
+        assert.deepEqual(finalData.entries, c.expectedFinalEntries);
+        assert.equal(finalData.trailingMarkdown, c.trailing);
+        assert.equal(finalData.raw + (finalData.trailingMarkdown ?? ""), completedText);
+        if (phase === "complete") {
+          await view.updateData(finalData);
+          const expectedSum = batchSummary(c.locale, c.expectedFinalEntries.length);
+          assert.ok(view.text().startsWith(expectedSum));
+          assertQueriesHidden(view, c.strictHiddenQueries, `${c.label}-final-closed`);
+          await view.pressButton(0);
+          assertQueriesHidden(view, c.strictHiddenQueries, `${c.label}-final-details`);
+          await view.pressButton(1);
+          assertRawNode(view, finalData.raw.trim(), 1);
+          for (const q of c.strictHiddenQueries) {
+            assert.equal(view.text().split(q).length - 1, 1);
+          }
+        }
+      }
+    });
+  }
+
+  // Diverging from a strict prefix into an invalid header must fall back cleanly in both phases
+  const diverged = [
+    `${h1}\n\n🔍 [ACP] Found 5 block(s) for "garden" in other sessions:`,
+    `${h1}\n\n🔍 [ACP] Found 5 block(s) for "garden": extra`,
+    `${h1}\n\n🔍 [ACP] Found 5 block(s) for "   ":`,
+    `${h1}\n\n🔍 [ACP] Found 0 block(s) for "garden":`,
+    `${h1}\n\n🔍 [ACP] Found 0 summary block(s) for "garden" — but 0 folded original(s) match:`,
+    `${h1}\n\n${h2Pwd.slice(0, -1)}\n\n${SEARCH_MIXED_ZH_SENTENCE}`,
+  ];
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const bad of diverged) {
+      assert.equal(run({ item: { type: "assistant_message", text: bad }, phase }), undefined, `${phase}: ${JSON.stringify(bad)}`);
+    }
+    const hitPlusEmpty = assertLosslessSequence(
+      run, findRenderer, `${h1}\n\n${SEARCH_EMPTY_LINE}`, phase,
+      ["activity-notice"], "search hit + search-empty batch",
+    );
+    assert.deepEqual(hitPlusEmpty[0].data, {
+      kind: "search-batch",
+      raw: `${h1}\n\n${SEARCH_EMPTY_LINE}`,
+      entries: [{ count: 5, originals: false }, { kind: "search-empty" }],
+    });
+  }
+});
+
+test("search-batch rejects errors, quotes, examples, cross-session, other notices, embedded notices, invalid separators and trailing fragments", (t) => {
+  const { run, findRenderer } = setupSearchBatch(t);
+  const h1 = searchHeader("garden/spring-notes", 5, false);
+  const h2 = searchHeader("garden/autumn-notes", 3, true);
+  const body = SEARCH_MIXED_ZH_SENTENCE;
+
+  const negatives = [
+    // Examples, quotes, code fences, indentation, leading prose
+    `Example:\n${h1}\n\n${h2}`,
+    `回执示例：\n${h1}\n\n${h2}\n\n${body}`,
+    `Prefix ${h1}\n\n${h2}`,
+    `> ${h1}\n> ${h2}`,
+    `> ${h1}\n\n${h2}`,
+    `${h1}\n\n> ${h2}`,
+    `\`\`\`text\n${h1}\n\n${h2}\n\`\`\``,
+    `~~~\n${h1}\n\n${h2}`,
+    `\`${h1}\`\n\n${h2}`,
+    `    ${h1}\n\n${h2}`,
+    `\t${h1}\n\n${h2}`,
+    `${h1}\n ${h2}`,
+    `${h1}\n    ${h2}`,
+    // Invalid separators
+    `---\n---\n${h1}\n\n${h2}`,
+    `----\n${h1}\n\n${h2}`,
+    `--- note\n${h1}\n\n${h2}`,
+    `${h1}\r${h2}`,
+    `${h1}\u2028${h2}`,
+    `${h1}\u2029${h2}`,
+    `${h1} ${h2}`,
+    // Cross-session headers (as first or second)
+    `🔍 [ACP] Found 5 block(s) across sessions for "garden":\n\n${h2}`,
+    `${h1}\n\n🔍 [ACP] Found 5 block(s) for "garden" in other sessions:`,
+    `${h1}\n\n🔍 [ACP] Found 0 summary block(s) for "garden" in other sessions — but 5 folded original(s) match:`,
+    `${h1}\n\n🔍 [ACP] Found 5 block(s) for "garden" (session s2):`,
+    // Malformed counts / queries / punctuation
+    `${h1}\n\n${searchHeader("garden", 0, false)}`,
+    `${h1}\n\n${searchHeader("garden", 0, true)}`,
+    `${h1}\n\n🔍 [ACP] Found 05 block(s) for "garden":`,
+    `${h1}\n\n🔍 [ACP] Found +5 block(s) for "garden":`,
+    `${h1}\n\n🔍 [ACP] Found 5.0 block(s) for "garden":`,
+    `${h1}\n\n🔍 [ACP] Found 9007199254740992 block(s) for "garden":`,
+    `${h1}\n\n🔍 [ACP] Found 1 summary block(s) for "garden" — but 2 folded original(s) match:`,
+    `${h1}\n\n${h2.replace("—", "-")}`,
+    `${h1}\n\n${h2.replace("—", "–")}`,
+    `${h1}\n\n${h2.replace("🔍 ", "")}`,
+    `${h1}\n\n${h2.replace("🔍", "❌")}`,
+    `${h1}\n\n${searchHeader("", 2, false)}`,
+    `${h1}\n\n${searchHeader("   ", 2, false)}`,
+    `${h1}\n\n${searchHeader("a\u2028b", 2, false)}`,
+    `${h1}\n\n${searchHeader("a\u2029b", 2, false)}`,
+    `${h1} \n\n${h2}`,
+    `${h1}\n\n${h2} extra`,
+    // Diagnostics, errors, trailing code/quote/fragments
+    `${h1}\n\n${h2}\n\nError: upstream timeout.`,
+    `${h1}\n\n${h2}\n\nWarning: retry later.`,
+    `${h1}\n\n${h2}\n\n错误：连接失败。`,
+    `${h1}\n\n${h2}\n\n告警：稍后重试。`,
+    `${h1}\n\n${h2}\n\n⚠ pending`,
+    `${h1}\n\n${h2}\n\n❌ 失败`,
+    `${h1}\n\n${h2}\n\n[System Error] busy.`,
+    `${h1}\n\n${h2}\n\n${body}\n\nError: failed.`,
+    `${h1}\n\n${h2}\n\n\`\`\`text\n${body}\n\`\`\``,
+    `${h1}\n\n${h2}\n\n> ${body}`,
+    `${h1}\n\n${h2}\n\n    ${body}`,
+    `${h1}\n\n${h2}\nmore`,
+    `${h1}\n\n${h2}\n\nmore`,
+    `${h1}\n\n${h2}\n...`,
+    `${h1}\n\n${h2}\nExtra trailing reply`,
+  ];
+
+  const migrated: Array<{ label: string; text: string; kinds: string[]; pendingIndices?: number[] }> = [
+    { label: "leading-prose", text: `前文说明。\n\n${h1}\n\n${h2}`, kinds: ["receipt-markdown", "activity-notice", "activity-notice"], pendingIndices: [1, 2] },
+    { label: "blank-body-between", text: `${h1}\n\n${body}\n\n${h2}`, kinds: ["activity-notice", "receipt-markdown", "activity-notice"], pendingIndices: [0, 2] },
+    { label: "single-nl-body-between", text: `${h1}\n${body}\n${h2}`, kinds: ["activity-notice", "receipt-markdown", "activity-notice"], pendingIndices: [0, 2] },
+    { label: "hr-between", text: `${h1}\n\n---\n\n${h2}`, kinds: ["activity-notice", "activity-notice"], pendingIndices: [0, 1] },
+    { label: "hit-then-empty", text: `${h1}\n\n${SEARCH_EMPTY_LINE}`, kinds: ["activity-notice"] },
+    { label: "empty-then-hit", text: `${SEARCH_EMPTY_LINE}\n\n${h1}`, kinds: ["activity-notice"] },
+    { label: "two-hits-then-empty", text: `${h1}\n\n${h2}\n\n${SEARCH_EMPTY_LINE}`, kinds: ["activity-notice"] },
+    { label: "hit-then-expand", text: `${h1}\n\n📤 [ACP] Block b2 content — 48 item(s)`, kinds: ["activity-notice", "activity-notice"], pendingIndices: [0] },
+    { label: "hit-then-compression", text: `${h1}\n\n📦 [ACP] Compressed m00001–m00020 → 1 block(s), ~120 tokens saved.] folded at 2032-06-18 14:27:53`, kinds: ["activity-notice", "compression-notice"], pendingIndices: [0] },
+    { label: "hit-then-blocks-empty", text: `${h1}\n\n[acp-status]\nCOMPRESSED — 0 blocks | 0 original → 0 summary\n[/acp-status]`, kinds: ["activity-notice", "activity-notice"], pendingIndices: [0] },
+    { label: "two-hits-then-expand", text: `${h1}\n\n${h2}\n\n📤 [ACP] Block b2 content — 48 item(s)`, kinds: ["activity-notice", "activity-notice", "activity-notice"], pendingIndices: [0, 1] },
+  ];
+
+  for (const phase of ["streaming", "complete"] as const) {
+    for (const text of negatives) {
+      assert.equal(run({ item: { type: "assistant_message", text }, phase }), undefined, `${phase}: ${JSON.stringify(text)}`);
+    }
+    for (const m of migrated) {
+      const items = assertLosslessSequence(run, findRenderer, m.text, phase, m.kinds, m.label);
+      for (const idx of m.pendingIndices ?? []) {
+        assert.equal(items[idx].data.pendingSearch, true, `${m.label}[${idx}] must hide query`);
+      }
+    }
+  }
+
+  // Ordinary non-sensitive single-newline incomplete inline prose: streaming folds, complete rejects
+  const partialBatchProse = `${h1}\n\n${searchHeader("garden/herb", 2, false)}\n已向 \`[garden]\``;
+  assert.equal(run({ item: { type: "assistant_message", text: partialBatchProse }, phase: "complete" }), undefined);
+});
+
+test("UI regression: 17-block search-miss (summary-only, originals, historical) keeps titles exact and hides fake query outside raw", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const fakeQuery = "FAKE_TOKEN_QUERY_api_key_demo";
+  const scopeBase = "Scope = compressed topics/summaries (active + folded-away)";
+  const scopeTail = " — NOT visible messages or other sessions; absence here ≠ never-discussed.";
+  const cases = [
+    {
+      label: "summary-only",
+      line: `🔍 [ACP] No blocks matched "${fakeQuery}" among 17 block(s). ${scopeBase}${scopeTail}`,
+      originals: false,
+      historical: false,
+    },
+    {
+      label: "with-originals",
+      line: `🔍 [ACP] No blocks matched "${fakeQuery}" among 17 block(s). ${scopeBase} + the folded original text${scopeTail}`,
+      originals: true,
+      historical: false,
+    },
+    {
+      label: "historical-with-originals",
+      line: `🔍 [ACP] No blocks matched "${fakeQuery}" among 17 block(s) in session pfa-archive_2026.1. ${scopeBase} + the folded original text${scopeTail}`,
+      originals: true,
+      historical: true,
+    },
+  ] as const;
+
+  for (const c of cases) {
+    for (const eol of ["\n", "\r\n"] as const) {
+      const raw = eol + c.line + eol;
+      for (const phase of ["streaming", "complete"] as const) {
+        const items = assertLosslessSequence(run, findRenderer, raw, phase, ["activity-notice"], `${c.label}-${eol}`);
+        assert.deepEqual(items[0].data, {
+          kind: "search-miss",
+          raw,
+          count: 17,
+          originals: c.originals,
+          ...(c.historical ? { historical: true } : {}),
+        });
+      }
+      for (const locale of ["zh-CN", "en"] as const) {
+        const en = locale === "en";
+        const expectedTitle = en ? "Search · No matches" : "搜索 · 未命中";
+        const view = await renderPluginItem(
+          t, "activity-notice", 1,
+          run({ item: { type: "assistant_message", text: raw }, phase: "complete" })!.items[0].data,
+          locale, { compact: en, platform: "web", findRenderer },
+        );
+        const showRawLabel = en ? "Show original notice" : "查看原始通知";
+        const hideRawLabel = en ? "Hide original notice" : "收起原始通知";
+        for (const [press, expanded, showRaw] of [
+          [null, false, false], [0, true, false], [1, true, true], [1, true, false], [0, false, false],
+        ] as const) {
+          if (press !== null) await view.pressButton(press);
+          const [header, toggle] = view.buttons();
+          assert.equal(header.props["aria-expanded"], expanded);
+          assert.equal(header.props.accessibilityLabel, expectedTitle);
+          assert.ok(view.text().startsWith(expectedTitle));
+          if (!showRaw) {
+            assertQueryHidden(view, fakeQuery, `${c.label}-${locale}-${expanded}`);
+          } else {
+            assert.equal(toggle.props.accessibilityLabel, hideRawLabel);
+            assertRawNode(view, c.line, 1);
+            assert.equal(view.text().split(fakeQuery).length - 1, 1);
+          }
+          if (expanded && !showRaw) {
+            assert.equal(toggle.props.accessibilityLabel, showRawLabel);
+            const details = view.text();
+            assert.match(details, en ? /17 compressed blocks/ : /17 个压缩块/);
+            assert.match(
+              details,
+              c.originals
+                ? (en ? /plus the folded original text/ : /及折叠原文/)
+                : (en ? /Excluded folded originals/ : /不含折叠原文/),
+            );
+            if (c.historical) assert.match(details, en ? /Historical session/ : /历史会话/);
+          }
+        }
+      }
+    }
+  }
+});
+
+test("UI regression: multi-entry hit/miss/empty/historical search-batch merges safely and hides all queries", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const hitQuery = "FAKE_HIT_QUERY";
+  const missQuery = "FAKE_MISS_secret_9";
+  const histQuery = "FAKE_HIST_token_7";
+  const hitLine = searchHeader(hitQuery, 3, false);
+  const missLine = `🔍 [ACP] No blocks matched "${missQuery}" among 17 block(s). Scope = compressed topics/summaries (active + folded-away) + the folded original text — NOT visible messages or other sessions; absence here ≠ never-discussed.`;
+  const emptyLine = "🔍 [ACP] No compressed blocks exist yet in session pfa-old_2 — nothing to search.";
+  const histHitLine = `🔍 [ACP] Found 0 summary block(s) for "${histQuery}" in session pfa-old_2 — but 2 folded original(s) match:`;
+  const body = `\n\n${SEARCH_MIXED_ZH_SENTENCE}`;
+
+  for (const eol of ["\n", "\r\n"] as const) {
+    const rawBlock = [hitLine, missLine, emptyLine, histHitLine].join(eol + eol);
+    const trailing = body.replaceAll("\n", eol);
+    const text = rawBlock + trailing;
+    for (const phase of ["streaming", "complete"] as const) {
+      const items = assertLosslessSequence(run, findRenderer, text, phase, ["activity-notice"], `mixed-batch-${eol}`);
+      assert.deepEqual(items[0].data, {
+        kind: "search-batch",
+        raw: rawBlock,
+        trailingMarkdown: trailing,
+        entries: [
+          { count: 3, originals: false },
+          { kind: "search-miss", count: 17, originals: true },
+          { kind: "search-empty", historical: true },
+          { count: 2, originals: true, historical: true },
+        ],
+      });
+    }
+    const data = run({ item: { type: "assistant_message", text }, phase: "complete" })!.items[0].data;
+    for (const locale of ["zh-CN", "en"] as const) {
+      const en = locale === "en";
+      const expected = en ? "Search · 4 searches" : "搜索 · 4 次";
+      const view = await renderPluginItem(t, "activity-notice", 1, data, locale, { platform: "web", findRenderer });
+      assert.equal(view.text(), expected + trailing);
+      assertQueriesHidden(view, [hitQuery, missQuery, histQuery], `batch-closed-${locale}`);
+      await view.pressButton(0);
+      assertQueriesHidden(view, [hitQuery, missQuery, histQuery], `batch-details-${locale}`);
+      const details = view.text();
+      assert.match(details, en ? /Matched 3 summary blocks/ : /命中 3 个摘要块/);
+      assert.match(details, en ? /No matches in 17 compressed blocks.*plus the folded original text/ : /已检索 17 个压缩块，未命中。.*及折叠原文/);
+      assert.match(details, en ? /Historical session.*No compressed blocks exist yet/ : /历史会话.*当前还没有压缩块/);
+      assert.match(details, en ? /Historical session.*2 folded originals matched/ : /历史会话.*折叠原文命中 2 条/);
+      assert.equal(view.tree.root.findAll((n) => String(n.type) === "SdkMarkdown").map((n) => n.props.children).join(""), trailing);
+      await view.pressButton(1);
+      assertRawNode(view, rawBlock, 1);
+      for (const q of [hitQuery, missQuery, histQuery]) {
+        assert.equal(view.text().split(q).length - 1, 1);
+      }
+      await view.pressButton(1);
+      assertQueriesHidden(view, [hitQuery, missQuery, histQuery], `batch-rehidden-${locale}`);
+    }
+  }
+});
+
+test("UI regression: partial streaming prefixes hide sensitive queries and screen-reader labels across first and subsequent lines", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const fakeSecret = "api_key=FAKE_STREAM_SECRET_1";
+  const missLine = `🔍 [ACP] No blocks matched "${fakeSecret}" among 17 block(s). Scope = compressed topics/summaries (active + folded-away) — NOT visible messages or other sessions; absence here ≠ never-discussed.`;
+  const firstSearch = searchHeader("FAKE_FIRST_ORDINARY", 2, false);
+  const prefix = `${firstSearch}\n\n已完成核对。\n\n`;
+
+  for (const [label, full, firstChar] of [
+    ["standalone-miss", missLine, '🔍 [ACP] No b'.length],
+    ["subsequent-miss", prefix + missLine, prefix.length + "🔍".length],
+  ] as const) {
+    for (let len = firstChar; len < full.length; len++) {
+      const partial = full.slice(0, len);
+      assert.equal(run({ item: { type: "assistant_message", text: partial }, phase: "complete" }), undefined, `${label}@${len} complete`);
+      const streaming = run({ item: { type: "assistant_message", text: partial }, phase: "streaming" });
+      assert.ok(streaming, `${label}@${len} streaming`);
+      const last = streaming.items.at(-1)!;
+      assert.equal(last.kind, "activity-notice");
+      assert.equal((last.data as { kind: string }).kind, "search-pending");
+      if (label === "subsequent-miss") {
+        assert.equal((streaming.items[0].data as { pendingSearch?: boolean }).pendingSearch, true);
+      }
+      if (len === partial.indexOf(fakeSecret) + fakeSecret.length || len === full.length - 1) {
+        const pendingView = await renderPluginItem(t, last.kind, last.version, last.data, "zh-CN", { findRenderer });
+        assertQueryHidden(pendingView, fakeSecret, `${label}@${len}`);
+        assert.equal(pendingView.text(), "搜索 · 正在接收结果…");
+      }
+    }
+  }
+
+  // Growing "---" separator after search-miss in streaming stays outside query and never exposes secret
+  for (const step of ["\n-", "\n--", "\n---"]) {
+    const partial = missLine + step;
+    const streaming = assertLosslessSequence(
+      run, findRenderer, partial, "streaming", ["activity-notice", "receipt-markdown"], `sep-${step.length}`,
+    );
+    const missView = await renderPluginItem(t, "activity-notice", 1, streaming[0].data, "en", { findRenderer });
+    assertQueryHidden(missView, fakeSecret, `sep-${step.length}`);
+    assert.equal(missView.text(), "Search · No matches");
+    assert.equal(run({ item: { type: "assistant_message", text: partial }, phase: "complete" }), undefined);
+  }
+});
+
+test("UI regression: Markdown composition combines receipt-markdown@1 with compression noop/already-covered and 0-item expand", async (t) => {
+  const { transformer, findRenderer } = mountClient(t);
+  const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
+  const leading = "开始执行维护。\n\n";
+  const alreadyCoveredNoop =
+    "📦 [ACP] Compression no-op: nothing was folded and nothing failed — "
+    + "Range m00010..m00019 folded nothing — every message in it is already covered by active block(s) b4, b7. "
+    + "Nothing failed and nothing needed redoing; do not resend this range. "
+    + "To rewrite or merge those blocks, reference them by block ID (b4..b7) instead. "
+    + "No eligible message ranges are available now; continue the task without compressing. "
+    + "Recheck acp_status after the context changes. Continue your current task.";
+  const middle = "\n\n| Area | Status |\n| :--- | :--- |\n| east | ok |\n\n";
+  const folded = "📦 [ACP] Compressed m00020–m00039 → 1 block(s), ~240 tokens saved.] folded at 2036-03-04 09:10:11";
+  const zeroExpand = "📤 [ACP] Block b4 content — 0 item(s), full";
+  const trailing = "\n\n## 结果\n\n全部记录已核对。";
+
+  for (const eol of ["\n", "\r\n"] as const) {
+    const text = [
+      leading, alreadyCoveredNoop, middle, folded, "\n", zeroExpand, trailing,
+    ].join("").replaceAll("\n", eol);
+    for (const phase of ["streaming", "complete"] as const) {
+      const items = assertLosslessSequence(
+        run, findRenderer, text, phase,
+        ["receipt-markdown", "compression-notice", "receipt-markdown", "compression-notice", "activity-notice", "receipt-markdown"],
+        `noop-covered-combo-${eol}`,
+      );
+      assert.deepEqual(items[0].data, { markdown: leading.replaceAll("\n", eol) });
+      assert.equal(items[1].data.noop, true);
+      assert.deepEqual(items[1].data.skippedRanges, [{ range: "m00010–m00019", reason: "consumed" }]);
+      assert.deepEqual(items[2].data, { markdown: middle.replaceAll("\n", eol) });
+      assert.deepEqual(items[4].data, {
+        kind: "expand",
+        raw: eol + zeroExpand,
+        id: "b4",
+        count: 0,
+        full: true,
+      });
+      assert.deepEqual(items[5].data, { markdown: trailing.replaceAll("\n", eol) });
+    }
+  }
+
+  // Render receipt-markdown@1 directly across web / iOS / Android
+  const mdPayload = { markdown: middle };
+  for (const platform of ["web", "ios", "android"] as const) {
+    const mdView = await renderPluginItem(t, "receipt-markdown", 1, mdPayload, "en", { platform, findRenderer });
+    const mdNodes = mdView.tree.root.findAll((n) => String(n.type) === "SdkMarkdown");
+    assert.deepEqual(mdNodes.map((n) => n.props.children), [middle]);
+    const wraps = mdView.tree.root.findAll((n) => String(n.type) === "View" && n.props.style?.overflowWrap === "anywhere");
+    assert.equal(wraps.length, platform === "web" ? 1 : 0);
+  }
+
+  // Render noop + already-covered card in zh-CN & en
+  for (const locale of ["zh-CN", "en"] as const) {
+    const en = locale === "en";
+    const parsed = run({ item: { type: "assistant_message", text: alreadyCoveredNoop }, phase: "complete" })!.items[0].data;
+    const view = await renderPluginItem(t, "compression-notice", 1, parsed, locale, { findRenderer });
+    const summary = en ? "Compression · Nothing to fold · 1 range skipped" : "压缩 · 无需折叠 · 已跳过 1 段";
+    assert.equal(view.text(), summary);
+    await view.pressButton(0);
+    assert.match(view.text(), en ? /No new compression blocks were created/ : /本次没有新增压缩块/);
+    assert.match(view.text(), en ? /An existing block already covers this content/ : /已被现有压缩块包含/);
+    assert.match(view.text(), /m00010–m00019/);
+    await view.pressButton(1);
+    assertRawNode(view, alreadyCoveredNoop, 1);
+    await view.pressButton(1);
+    await view.pressButton(0);
+    assert.equal(view.text(), summary);
+  }
+});

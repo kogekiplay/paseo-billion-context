@@ -6,102 +6,48 @@ import {
   type PluginTimelineTransformerContribution,
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
-import { parseActivityNotice } from "./activity-notice.ts";
-import {
-  parseCompression, parseCompressionBeforeMarkdown, parseTrailingCompression, type CompressionNotice,
-} from "./compression.ts";
-import { parseFailureNotice } from "./failure-notice.ts";
+import { z } from "zod";
+import type { CompressionNotice } from "./compression.ts";
 import { messages } from "./messages.ts";
-import { parseOverviewNotice } from "./overview-notice.ts";
-import { parseSignatureNotice, type SignatureNotice } from "./signature-notice.ts";
-import { parseStatusNotice, type StatusNotice } from "./status-notice.ts";
+import { parseAcpNoticeItems, RECEIPT_MARKDOWN_KIND } from "./receipt-sequence.ts";
+import type { SignatureNotice } from "./signature-notice.ts";
+import type { StatusNotice } from "./status-notice.ts";
+import { parseToolReceipt } from "./tool-receipt.ts";
+
+export {
+  ACTIVITY_NOTICE_KIND, ACTIVITY_NOTICE_VERSION,
+  COMPRESSION_NOTICE_KIND, COMPRESSION_NOTICE_VERSION,
+  FAILURE_NOTICE_KIND, FAILURE_NOTICE_VERSION,
+  OVERVIEW_NOTICE_KIND, OVERVIEW_NOTICE_VERSION,
+  SIGNATURE_NOTICE_KIND, SIGNATURE_NOTICE_VERSION,
+  STATUS_NOTICE_KIND, STATUS_NOTICE_VERSION,
+} from "./receipt-sequence.ts";
 
 export const ACP_NOTICE_TRANSFORMER_ID = "acp-notice";
-export const COMPRESSION_NOTICE_KIND = "compression-notice";
-export const COMPRESSION_NOTICE_VERSION = 1;
-export const STATUS_NOTICE_KIND = "status-notice";
-export const STATUS_NOTICE_VERSION = 1;
-export const SIGNATURE_NOTICE_KIND = "signature-notice";
-export const SIGNATURE_NOTICE_VERSION = 1;
-export const ACTIVITY_NOTICE_KIND = "activity-notice";
-export const ACTIVITY_NOTICE_VERSION = 1;
-export const FAILURE_NOTICE_KIND = "failure-notice";
-export const FAILURE_NOTICE_VERSION = 1;
-export const OVERVIEW_NOTICE_KIND = "overview-notice";
-export const OVERVIEW_NOTICE_VERSION = 1;
 
 export const transformAcpNotice: PluginTimelineTransformerContribution<"assistant_message">["transform"] = ({
   item,
+  phase,
 }) => {
-  const compression = parseCompression(item.text)
-    ?? parseTrailingCompression(item.text)
-    ?? parseCompressionBeforeMarkdown(item.text);
-  if (compression) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: COMPRESSION_NOTICE_KIND,
-        version: COMPRESSION_NOTICE_VERSION,
-        data: compression,
-      }],
-    };
-  }
-  const status = parseStatusNotice(item.text);
-  if (status) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: STATUS_NOTICE_KIND,
-        version: STATUS_NOTICE_VERSION,
-        data: status,
-      }],
-    };
-  }
-  const signature = parseSignatureNotice(item.text);
-  if (signature) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: SIGNATURE_NOTICE_KIND,
-        version: SIGNATURE_NOTICE_VERSION,
-        data: signature,
-      }],
-    };
-  }
-  const activity = parseActivityNotice(item.text);
-  if (activity) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: ACTIVITY_NOTICE_KIND,
-        version: ACTIVITY_NOTICE_VERSION,
-        data: activity,
-      }],
-    };
-  }
-  const failure = parseFailureNotice(item.text);
-  if (failure) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: FAILURE_NOTICE_KIND,
-        version: FAILURE_NOTICE_VERSION,
-        data: failure,
-      }],
-    };
-  }
-  const overview = parseOverviewNotice(item.text);
-  if (overview) {
-    return {
-      items: [{
-        type: "plugin",
-        kind: OVERVIEW_NOTICE_KIND,
-        version: OVERVIEW_NOTICE_VERSION,
-        data: overview,
-      }],
-    };
-  }
-  return undefined;
+  const items = parseAcpNoticeItems(item.text, phase, parseToolReceipt);
+  return items && { items };
+};
+
+const markdownSchema = z.strictObject({ markdown: z.string().min(1) });
+
+function renderMarkdown(markdown: string, platform?: "web" | "ios" | "android") {
+  return platform === "web"
+    ? <View style={webMarkdownWrapStyle}><Markdown>{markdown}</Markdown></View>
+    : <Markdown>{markdown}</Markdown>;
+}
+
+export const receiptMarkdownRenderer = {
+  kind: RECEIPT_MARKDOWN_KIND,
+  version: 1,
+  schema: markdownSchema,
+  Component({ item, layout }: PluginTimelineItemProps<z.infer<typeof markdownSchema>>) {
+    return renderMarkdown(item.data.markdown, layout?.platform);
+  },
 };
 
 export function resolveMonoFont(platform?: "ios" | "android" | "web") {
@@ -271,6 +217,7 @@ const skippedReasonKeys = {
   dead: "noticeSkippedReasonDead",
   overlap: "noticeSkippedReasonOverlap",
   consumed: "noticeSkippedReasonConsumed",
+  protected: "noticeSkippedProtected",
 } as const satisfies Record<CompressionSkippedReason, string>;
 
 function subtractSkippedRanges(
@@ -320,7 +267,7 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
 
   const skippedRanges = data.skippedRanges ?? [];
   const hasSkipped = skippedRanges.length > 0;
-  const isCompactSkipped = Boolean(layout?.compact && hasSkipped);
+  const isCompactSkipped = Boolean(layout?.compact && hasSkipped && !data.noop);
   const remainingRanges = subtractSkippedRanges(data.ranges, skippedRanges);
   const skippedGroups = groupSkippedRanges(skippedRanges);
   const protectedGroups: NonNullable<CompressionNotice["protectedGroups"]> = (data.protectedGroups ?? []).filter(
@@ -334,7 +281,7 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
     count: data.tokens,
     tokens: formatNumber(data.tokens),
   });
-  const fullSummary = `${compactSummary} · ${savedSummary}`;
+  const fullSummary = data.noop ? t("noticeNoop") : `${compactSummary} · ${savedSummary}`;
   const summary = isCompactSkipped ? compactSummary : fullSummary;
   const skippedHint = hasSkipped
     ? t("noticeSkippedShort", {
@@ -356,9 +303,10 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
         count: protectedGroups.length,
         groups: formatNumber(protectedGroups.length),
       });
-  const optionalHint = [skippedHint, mediaHint, protectedHint].filter(Boolean).join(" · ");
+  const adjustmentHint = data.adjustments?.length ? t("noticeAdjustments") : "";
+  const optionalHint = [skippedHint, mediaHint, protectedHint, adjustmentHint].filter(Boolean).join(" · ");
   const extraWarningHint = data.hasOtherWarnings ? t("noticeExtraWarnings") : "";
-  const headerLabel = [fullSummary, skippedHint, mediaHint, protectedHint, extraWarningHint].filter(Boolean).join(" · ");
+  const headerLabel = [fullSummary, optionalHint, extraWarningHint].filter(Boolean).join(" · ");
 
   const card = (
     <NoticeShell
@@ -366,7 +314,7 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
       layout={layout}
       icon={data.hasOtherWarnings ? "AlertTriangle" : "Layers"}
       summary={summary}
-      hint={layout?.compact ? skippedHint : optionalHint}
+      hint={layout?.compact ? skippedHint || adjustmentHint : optionalHint}
       warningText={extraWarningHint}
       headerLabel={headerLabel}
       raw={data.raw}
@@ -386,6 +334,12 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
 
         return (
           <>
+            {data.noop && (
+              <Text style={[styles.note, { fontSize: smallSize, color: colors.foregroundMuted }]}>
+                {t("noticeNoopDetail")}
+              </Text>
+            )}
+
             {isCompactSkipped && (
               <View style={styles.metaRow}>
                 <Text style={[styles.metaLabel, { fontSize: smallSize, color: colors.foregroundMuted }]}>
@@ -476,6 +430,17 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
                     </View>
                   ))}
                 </View>
+              </View>
+            )}
+
+            {data.adjustments && (
+              <View style={styles.metaRow}>
+                <Text style={[styles.metaLabel, { fontSize: smallSize, color: colors.foregroundMuted }]}>
+                  {adjustmentHint}
+                </Text>
+                <Text selectable style={[styles.metaValue, { fontSize: smallSize, color: colors.foreground }]}>
+                  {data.adjustments.join("\n")}
+                </Text>
               </View>
             )}
 
@@ -576,15 +541,11 @@ export function CompressionNoticeItem({ item, theme, layout }: PluginTimelineIte
     />
   );
   if (!data.leadingMarkdown && !data.trailingMarkdown) return card;
-  const renderMarkdown = (markdown: string) =>
-    layout?.platform === "web"
-      ? <View style={webMarkdownWrapStyle}><Markdown>{markdown}</Markdown></View>
-      : <Markdown>{markdown}</Markdown>;
   return (
     <>
-      {data.leadingMarkdown && renderMarkdown(data.leadingMarkdown)}
+      {data.leadingMarkdown && renderMarkdown(data.leadingMarkdown, layout?.platform)}
       {card}
-      {data.trailingMarkdown && renderMarkdown(data.trailingMarkdown)}
+      {data.trailingMarkdown && renderMarkdown(data.trailingMarkdown, layout?.platform)}
     </>
   );
 }

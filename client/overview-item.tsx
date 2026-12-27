@@ -114,6 +114,7 @@ function OverviewDetails({
   const singleBlock = data.blocks.total === 1 && data.blocks.rows.length === 1;
 
   const rangeRows = data.ranges?.rows ?? [];
+  const includesProtected = rangeRows.some(row => "protectedTokens" in row);
   const visibleRanges = showAllRanges ? rangeRows : rangeRows.slice(0, DEFAULT_LIST_LIMIT);
   const hiddenRanges = Math.max(0, rangeRows.length - DEFAULT_LIST_LIMIT);
   const hasRanges = Boolean(data.ranges && (data.ranges.total > 0 || rangeRows.length > 0));
@@ -136,6 +137,31 @@ function OverviewDetails({
   }
   const { startedHeavy, usage, underHarvest, distillation } = data.analysis ?? {};
   const diagnoses: string[] = [];
+  if (data.retired) {
+    diagnoses.push(t("overviewRetired", {
+      count: data.retired.total, countLabel: formatNumber(data.retired.total), tokens: data.retired.summary,
+    }));
+  }
+  if (data.protectedMass) {
+    diagnoses.push(t("overviewProtectedMass", {
+      tokens: data.protectedMass.total, hard: formatNumber(data.protectedMass.hard), zone: formatNumber(data.protectedMass.zone),
+    }));
+  }
+  if (data.keepalive) {
+    const { pings, lastHitMinutes } = data.keepalive;
+    const last = lastHitMinutes === undefined ? "" : " · " + t("overviewKeepaliveHit", { minutes: formatNumber(lastHitMinutes) });
+    diagnoses.push(t("overviewKeepalive", { pings: formatNumber(pings) }) + last);
+  }
+  if (data.store) {
+    const { items, hits, calls, delivered, dropped, rangeRestores } = data.store;
+    diagnoses.push([
+      t("overviewStore", { items: formatNumber(items), hits: formatNumber(hits), calls: formatNumber(calls) }),
+      delivered && t("overviewDelivered", { value: formatNumber(delivered) }),
+      dropped && t("overviewDropped", { value: formatNumber(dropped) }),
+      rangeRestores && t("overviewRangeRestores", { value: formatNumber(rangeRestores) }),
+    ].filter(Boolean).join(" · "));
+  }
+  if (data.blockSpans) diagnoses.push(t("overviewBlockSpans", { count: data.blockSpans, countLabel: formatNumber(data.blockSpans) }));
   if (startedHeavy) {
     diagnoses.push(t("overviewStartedHeavy") + " · " + t("overviewFirstRequest", {
       tokens: startedHeavy.tokens, messages: formatMessages(startedHeavy.messages), size: startedHeavy.size,
@@ -177,6 +203,26 @@ function OverviewDetails({
 
   return (
     <>
+      {data.cacheRoutingBlocked && (
+        <View style={warningStyle}>
+          <Text style={[noteStyle, noticeStyles.emphasis]}>{t("overviewCacheRoutingBlocked")}</Text>
+          <Text style={noteStyle}>{t("overviewCacheRoutingNote", {
+            count: data.cacheRoutingBlocked.destinations, countLabel: formatNumber(data.cacheRoutingBlocked.destinations),
+          })}</Text>
+        </View>
+      )}
+      {data.pressure && (
+        <View style={warningStyle}>
+          <Text style={noteStyle}>
+            {t(pressureNotes[data.pressure])}
+          </Text>
+        </View>
+      )}
+      {data.forkSkipped && (
+        <View style={warningStyle}>
+          <Text style={noteStyle}>{t("overviewForkNote", { countLabel: formatNumber(data.forkSkipped) })}</Text>
+        </View>
+      )}
       {archive && (
         <View style={warningStyle}>
           <Text style={[noteStyle, noticeStyles.emphasis, noticeStyles.tabular]}>
@@ -267,6 +313,11 @@ function OverviewDetails({
           )}
         </View>
       )}
+      {data.undecryptedTunnels && (
+        <View style={warningStyle}>
+          <Text style={noteStyle}>{t("overviewTunnelNote", { countLabel: formatNumber(data.undecryptedTunnels) })}</Text>
+        </View>
+      )}
       {traffic && (
         <View style={[styles.note, { borderLeftColor: colors.statusWarning }]}>
           <Text style={[noticeStyles.note, styles.wrapText, textStyle]}>
@@ -303,6 +354,11 @@ function OverviewDetails({
               selectable
               value={t("overviewTokens", { count: data.billed.estimated, tokens: formatNumber(data.billed.estimated) })}
             />
+          )}
+          {data.billed.estimateLow && (
+            <Text style={noteStyle}>
+              {t(data.billed.bounded ? "overviewEstimateLowBounded" : "overviewEstimateLow")}
+            </Text>
           )}
         </View>
       )}
@@ -395,7 +451,7 @@ function OverviewDetails({
       {hasRanges && data.ranges && (
         <View style={[styles.section, dividerStyle]}>
           <View style={styles.sectionHeader}>
-            <Text style={[styles.sectionHeading, mutedStyle]}>{t("overviewRangesTitle")}</Text>
+            <Text style={[styles.sectionHeading, mutedStyle]}>{t(includesProtected ? "overviewAllRanges" : "overviewRangesTitle")}</Text>
             <Text style={[noticeStyles.tabular, mutedStyle]}>
               {t("overviewRangesMeta", { count: data.ranges.total, countLabel: formatNumber(data.ranges.total) })}
             </Text>
@@ -411,9 +467,14 @@ function OverviewDetails({
                     <Text style={[noticeStyles.tabular, mutedStyle]}>{formatMessages(row.count)}</Text>
                   </View>
                   <Text style={[noticeStyles.note, noticeStyles.tabular, mutedStyle]}>
-                    {t("overviewRangeBreakdown", { tool: row.toolPercent, text: row.textPercent })}
+                    {"toolPercent" in row
+                      ? t("overviewRangeBreakdown", { tool: row.toolPercent, text: row.textPercent })
+                      : row.compressibleTokens
+                        ? t("overviewMixedRange", { compressible: row.compressibleTokens, protected: row.protectedTokens })
+                        : t("overviewProtectedRange")}
                     {row.users ? ` · ${t("overviewRangeUsers", { count: row.users, countLabel: formatNumber(row.users) })}` : ""}
                   </Text>
+                  {row.dangerous && <Text style={[noteStyle, { color: colors.statusWarning }]}>{t("overviewCautionNote")}</Text>}
                 </View>
               ))}
             </View>
@@ -483,6 +544,13 @@ function OverviewDetails({
   );
 }
 
+const pressureNotes = {
+  emergency: "overviewEmergencyNote",
+  overLimit: "overviewOverLimitNote",
+  escalation: "overviewEscalationNote",
+  lowMass: "overviewLowMassNote",
+} as const;
+
 export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemProps<OverviewNotice>) {
   const { data } = item;
   const archive = data.archive && data.archive.total > 0 ? data.archive : undefined;
@@ -499,10 +567,21 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
   const blocksPart = data.blocks.total > 0
     ? t("overviewBlocksShort", { count: data.blocks.total, countLabel: formatNumber(data.blocks.total) })
     : "";
+  const includesProtected = data.ranges?.rows.some(row => "protectedTokens" in row);
   const rangesPart = data.ranges && data.ranges.total > 0
-    ? t("overviewRangesShort", { count: data.ranges.total, countLabel: formatNumber(data.ranges.total) })
+    ? t(includesProtected ? "overviewRangesMeta" : "overviewRangesShort", {
+      count: data.ranges.total, countLabel: formatNumber(data.ranges.total),
+    })
     : "";
 
+  const priorityWarnings = [
+    data.cacheRoutingBlocked && t("overviewCacheRoutingBlocked"),
+    data.pressure && t("overviewPressure"),
+    data.forkSkipped && t("overviewForkSkipped"),
+    data.undecryptedTunnels && t("overviewTunnelWarning"),
+    data.ranges?.rows.some(row => row.dangerous) && t("overviewCaution"),
+    includesProtected && t("overviewProtectedRanges"),
+  ].filter(Boolean) as string[];
   const otherWarnings = [
     data.unknownRefs && t("overviewUnknownRefs"),
     data.unrecognizedPaths && t("overviewUnrecognizedPaths"),
@@ -512,7 +591,7 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
   ].filter(Boolean) as string[];
   const hasBothRisks = Boolean(archive && conflicts);
   const compact = Boolean(layout?.compact);
-  const totalWarnings = Number(Boolean(archive)) + Number(Boolean(conflicts)) + otherWarnings.length;
+  const totalWarnings = Number(Boolean(archive)) + Number(Boolean(conflicts)) + otherWarnings.length + priorityWarnings.length;
   const compactMulti = compact && totalWarnings > 1;
   const visibleRiskWarnings = [
     archive && t(compact && hasBothRisks ? "overviewArchiveCompact" : "overviewArchive"),
@@ -527,11 +606,9 @@ export function OverviewNoticeItem({ item, theme, layout }: PluginTimelineItemPr
     }),
   ].filter(Boolean) as string[];
   const hasRisk = visibleRiskWarnings.length > 0;
-  const warnings = hasRisk
-    ? (compact && hasBothRisks ? visibleRiskWarnings : [...visibleRiskWarnings, ...otherWarnings])
-    : otherWarnings;
+  const warnings = [...priorityWarnings, ...visibleRiskWarnings, ...(compact && hasBothRisks ? [] : otherWarnings)];
   const warning = warnings.join(" · ");
-  const accessibleWarning = [...accessibleRiskWarnings, ...otherWarnings].join(" · ");
+  const accessibleWarning = [...priorityWarnings, ...accessibleRiskWarnings, ...otherWarnings].join(" · ");
   const sync = data.nativeCompaction ? t(data.nativeCompaction.pendingRebase ? "overviewSyncPending" : "overviewSynced") : "";
   const initial = data.analysis?.startedHeavy ? t("overviewStartedHeavy") : "";
   const title = t("overviewTitle");

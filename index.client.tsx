@@ -16,6 +16,7 @@ import {
   FAILURE_NOTICE_VERSION,
   OVERVIEW_NOTICE_KIND,
   OVERVIEW_NOTICE_VERSION,
+  receiptMarkdownRenderer,
   SIGNATURE_NOTICE_KIND,
   SIGNATURE_NOTICE_VERSION,
   SignatureNoticeItem,
@@ -30,6 +31,7 @@ import { AgentPanel, Overview } from "./client/panel.tsx";
 import { SettingsScreen } from "./client/settings.tsx";
 import { signatureNoticeSchema } from "./client/signature-notice.ts";
 import { statusNoticeSchema } from "./client/status-notice.ts";
+import { toolReceiptRenderer } from "./client/tool-receipt-item.tsx";
 import { settingsDefinition } from "./shared/settings.ts";
 
 const openPanel = ({ workspaceLayout, agent }: PluginAgentCommandContext) => {
@@ -101,6 +103,8 @@ export default function contribute(client: PluginClientContext) {
       schema: overviewNoticeSchema,
       Component: OverviewNoticeItem,
     }),
+    client.addTimelineRenderer(receiptMarkdownRenderer),
+    client.addTimelineRenderer(toolReceiptRenderer),
   ];
   return async () => {
     await Promise.all(registrations.reverse().map((remove) => remove()));
