@@ -201,3 +201,63 @@ test("a following status becomes a card only at the closing sentinel, keeping th
     }
   }
 });
+
+test("consumed compression receipts and grouped mixed sub-lists round-trip through registered v1 schemas", () => {
+  const consumedFold = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+    + "Range m00010..m00020 folded nothing — every message in it is already covered by active block(s) b7. "
+    + "Nothing failed and nothing needed redoing; do not resend this range. "
+    + "To rewrite or merge those blocks, reference them by block ID (b7..b7) instead.] folded at 2032-06-18 09:30:10";
+  const groupedBody = [
+    "已完成 **春季方案 3（原生 `2.5×` / `2.625×` 测试）** 并检查 `garden`，进度（`ok`）：",
+    "",
+    "- **现场记录（`A1` 检查）**：",
+    "  - `温度` 正常，**已校准 `a`/`b`**。",
+    "  - 通过 `工具` 确认。",
+    "  - `水位` 正常。",
+    "",
+    "- **后续任务（等待完成）**：",
+    "  1. **小组 1（`A`）**：检查 `种子`。",
+    "  2. **小组 2（`B`）**：处理 `水泵`。",
+    "",
+    "两组完成后继续复核（记录 A/C/D）。注意：保留 `日志`，明早验证。",
+  ].join("\n");
+
+  for (const phase of phases) {
+    for (const nl of ["\n", "\r\n"]) {
+      const raw = nl.repeat(3) + consumedFold;
+      const markdown = nl + groupedBody.replaceAll("\n", nl);
+      const [card, body] = roundTrip(raw + markdown, phase, "compression-notice", "receipt-markdown");
+      assert.equal(card.raw, raw);
+      assert.equal(card.trailingMarkdown, undefined);
+      assert.deepEqual(card.skippedRanges, [{ range: "m00010–m00020", reason: "consumed" }]);
+      assert.deepEqual(body, { markdown });
+
+      const cleanRaw = nl.repeat(3) + fold;
+      const [cleanCard] = roundTrip(cleanRaw + markdown, phase, "compression-notice");
+      assert.equal(cleanCard.raw, cleanRaw);
+      assert.equal(cleanCard.trailingMarkdown, markdown);
+    }
+    assert.equal(transform(consumedFold.replace("] folded", "; Unknown warning.] folded") + "\n" + groupedBody, phase), undefined);
+    assert.equal(transform(consumedFold + "\n" + groupedBody.replace("  - 通过 `工具` 确认。", "  - 告警：温度异常。"), phase), undefined);
+    assert.equal(transform(consumedFold + "\n" + groupedBody.replace("  - 通过 `工具` 确认。", "  - ```txt\ncode\n```"), phase), undefined);
+  }
+  // Character-by-character streaming keeps the consumed card folded and lossless, while complete stays strict.
+  for (const nl of ["\n", "\r\n"]) {
+    const raw = nl.repeat(3) + consumedFold;
+    const markdown = nl + groupedBody.replaceAll("\n", nl);
+    for (let length = 1; length <= markdown.length; length++) {
+      const slice = markdown.slice(0, length);
+      if (slice.trim()) {
+        const [card, body] = roundTrip(raw + slice, "streaming", "compression-notice", "receipt-markdown");
+        assert.equal(card.raw, raw);
+        assert.deepEqual(card.skippedRanges, [{ range: "m00010–m00020", reason: "consumed" }]);
+        assert.deepEqual(body, { markdown: slice });
+      } else {
+        const [card] = roundTrip(raw + slice, "streaming", "compression-notice");
+        assert.equal(card.raw, raw + slice);
+      }
+    }
+    assert.equal(transform(raw + nl + "已完成", "complete"), undefined);
+  }
+  assert.equal(transform(consumedFold + "\n" + groupedBody.replace("  - 通过 `工具` 确认。", "  1. 通过 `工具` 确认。"), "complete"), undefined);
+});

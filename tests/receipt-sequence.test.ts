@@ -436,3 +436,330 @@ test("visits each candidate in a long mixed run once without recursive splitting
   assert.equal(roundTrip(input, "complete", extra).length, 2048);
   assert.equal(calls, 1024);
 });
+
+const consumedCovered = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+  + "Range m00010..m00020 folded nothing — every message in it is already covered by active block(s) b7. "
+  + "Nothing failed and nothing needed redoing; do not resend this range. "
+  + "To rewrite or merge those blocks, reference them by block ID (b7..b7) instead.] folded at 2032-06-18 09:30:10";
+const consumedUnnamed = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+  + "Range m00010..m00020 folded nothing — every message in it is already covered by active block(s). "
+  + "Nothing failed; do not resend this range. "
+  + "To rewrite or merge those blocks, reference them by block ID instead.] folded at 2032-06-18 09:30:10";
+const consumedSkipped = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+  + "Skipped range (m00010..m00020) — already compressed (messages consumed by existing block(s)); "
+  + "nothing to compress.] folded at 2032-06-18 09:30:10";
+const consumedRefold = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+  + "Skipped range (m00010..m00020) — already compressed: blocked by b7 (not restored); "
+  + "nothing to compress.] folded at 2032-06-18 09:30:10";
+
+const groupedListBody = [
+  "已完成 **春季方案 3（原生 `2.5×` / `2.625×` 测试）** 并检查 `garden`，进度（`ok`）：",
+  "",
+  "- **现场记录（`A1` 检查）**：",
+  "  - `温度` 正常，**已校准 `a`/`b`**。",
+  "  - 通过 `工具` 确认。",
+  "  - `水位` 正常。",
+  "",
+  "- **后续任务（等待完成）**：",
+  "  1. **小组 1（`A`）**：检查 `种子`。",
+  "  2. **小组 2（`B`）**：处理 `水泵`。",
+  "",
+  "两组完成后继续复核（记录 A/C/D）。注意：保留 `日志`，明早验证。",
+].join("\n");
+
+test("preserves consumed compression receipts before simple prose and grouped mixed-sublist Markdown", () => {
+  const zoneSkip = "Range m00030..m00039 folded nothing — it lies entirely inside the protected zone (the last 5 messages "
+    + "and/or the most recent user message), which always stays visible. Nothing failed; do not resend this range. "
+    + "Session highest allocated ref is m00039 — target older ranges only.";
+  const consumedAndProtected = consumedCovered
+    .replace("m00022–m00029 →", "m00022–m00029, m00030–m00039 →")
+    .replace("] folded", "; " + zoneSkip + "] folded");
+
+  for (const phase of phases) {
+    for (const newline of endings) {
+      for (const prefixCount of [0, 1, 3]) {
+        const prefix = newline.repeat(prefixCount);
+        for (const receipt of [consumedCovered, consumedUnnamed, consumedSkipped, consumedRefold, consumedAndProtected]) {
+          const raw = prefix + receipt;
+          for (const body of [
+            "已完成核对。",
+            "Garden check complete.",
+            "`garden.ts` 已完成验证。",
+            "**春季记录已归档！**",
+            "---\n已完成核对。",
+            groupedListBody,
+          ]) {
+            const markdown = newline + body.replaceAll("\n", newline);
+            const items = roundTrip(raw + markdown, phase);
+            assert.deepEqual(items.map(item => item.kind), ["compression-notice", "receipt-markdown"]);
+            const card = compressionSchema.parse(items[0].data);
+            assert.equal(card.raw, raw);
+            assert.equal(card.trailingMarkdown, undefined);
+            assert.equal(card.skippedRanges?.[0]?.reason, "consumed");
+            assert.equal(card.skippedRanges?.[0]?.range, "m00010–m00020");
+            if (receipt === consumedAndProtected) {
+              assert.deepEqual(card.skippedRanges, [
+                { range: "m00010–m00020", reason: "consumed" },
+                { range: "m00030–m00039", reason: "protected" },
+              ]);
+            }
+            assert.deepEqual(items[1].data, { markdown });
+          }
+        }
+      }
+      // Sequence combining a preceding receipt with consumed receipt and grouped list
+      const seq = expand + newline + consumedCovered + newline + groupedListBody.replaceAll("\n", newline);
+      const seqItems = roundTrip(seq, phase);
+      assert.deepEqual(seqItems.map(item => item.kind), ["activity-notice", "compression-notice", "receipt-markdown"]);
+      const seqCard = compressionSchema.parse(seqItems[1].data);
+      assert.equal(seqCard.raw, newline + consumedCovered);
+      assert.deepEqual(seqCard.skippedRanges, [{ range: "m00010–m00020", reason: "consumed" }]);
+      assert.deepEqual(seqItems[2].data, { markdown: newline + groupedListBody.replaceAll("\n", newline) });
+    }
+  }
+});
+
+test("supports multi-group unordered lists with blank group separators and mixed sub-list types on clean and consumed receipts", () => {
+  const variants = [
+    groupedListBody,
+    // Ordered first, unordered second (English, * bullets, ) ordered delimiter)
+    [
+      "Completed **Spring Plan 3 (`2.5×` check)** for `garden`, status (`ok`):",
+      "",
+      "* **Next steps (`A`)**:",
+      "  1) Check `seeds`.",
+      "  2) Inspect `pump`.",
+      "",
+      "* **Field notes (`B`)**:",
+      "  * `temp` normal, **calibrated `a`/`b`**.",
+      "  * Confirmed via `tool`.",
+      "",
+      "Review logs tomorrow morning.",
+    ].join("\n"),
+    // Three groups alternating unordered / ordered / unordered with closing sentence
+    [
+      "三组巡查结果如下：",
+      "",
+      "- **第一组（东区）**：",
+      "  - `湿度` 达标。",
+      "  - 补光正常。",
+      "",
+      "- **第二组（西区）**：",
+      "  1. 清理 `滤网`。",
+      "  2. 核对传感器错误处理：保留日志。",
+      "",
+      "- **第三组（北区）**：",
+      "  * `营养液` 充足。",
+      "  * 通风已开启。",
+      "",
+      "明早继续复核。",
+    ].join("\n"),
+    // Two unordered-child groups without closing sentence
+    [
+      "检查结果如下：",
+      "",
+      "+  **记录 A**：",
+      "   - 核对 `east`。",
+      "   - 更新 `notes`。",
+      "",
+      "+  **记录 B**：",
+      "   - 核对 `west`。",
+    ].join("\n"),
+    // Two ordered-child groups separated by a blank line
+    [
+      "执行清单如下：",
+      "",
+      "- **阶段一**：",
+      "  1. 检查 `a`。",
+      "  2. 检查 `b`。",
+      "",
+      "- **阶段二**：",
+      "  1. 检查 `c`。",
+      "  2. 检查 `d`。",
+    ].join("\n"),
+    // Adjacent grouped unordered + ordered groups (no blank line between groups)
+    [
+      "进度如下：",
+      "",
+      "- **现场记录**：",
+      "  - `温度` 正常。",
+      "  - `水位` 正常。",
+      "- **后续任务**：",
+      "  1. 检查 `种子`。",
+      "  2. 处理 `水泵`。",
+    ].join("\n"),
+  ];
+
+  for (const phase of phases) {
+    for (const newline of endings) {
+      for (const body of variants) {
+        const trailing = newline + body.replaceAll("\n", newline);
+        // Clean receipt uses single-card compression-notice with trailingMarkdown
+        const cleanRaw = newline.repeat(3) + compression;
+        const cleanItems = roundTrip(cleanRaw + trailing, phase);
+        assert.deepEqual(cleanItems.map(item => item.kind), ["compression-notice"]);
+        const cleanCard = compressionSchema.parse(cleanItems[0].data);
+        assert.equal(cleanCard.raw, cleanRaw);
+        assert.equal(cleanCard.trailingMarkdown, trailing);
+
+        // Consumed receipt splits into compression-notice + receipt-markdown without swallowing body into raw
+        const consumedRaw = newline.repeat(3) + consumedCovered;
+        const consumedItems = roundTrip(consumedRaw + trailing, phase);
+        assert.deepEqual(consumedItems.map(item => item.kind), ["compression-notice", "receipt-markdown"]);
+        const consumedCard = compressionSchema.parse(consumedItems[0].data);
+        assert.equal(consumedCard.raw, consumedRaw);
+        assert.equal(consumedCard.trailingMarkdown, undefined);
+        assert.deepEqual(consumedCard.skippedRanges, [{ range: "m00010–m00020", reason: "consumed" }]);
+        assert.deepEqual(consumedItems[1].data, { markdown: trailing });
+      }
+    }
+  }
+});
+
+test("rejects malformed grouped lists, unsafe warnings, truncation, examples and diagnostics with clean or consumed receipts", () => {
+  const overlapReceipt = "📦 [ACP] Compressed m00010–m00020, m00015–m00029 → 1 block(s), ~5916 tokens saved. "
+    + "Skipped range (m00015..m00029) — overlaps an earlier range in the batch; "
+    + "the earlier range takes precedence. Keep ranges disjoint.] folded at 2032-06-18 09:30:10";
+  const deadReceipt = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
+    + "Skipped range (m00010..m00020) — its refs m00010 are DEAD (the client rewrote or dropped those messages); "
+    + "this range can never compress, do not retry it.] folded at 2032-06-18 09:30:10";
+  const mediaReceipt = "📦 [ACP] Compressed m00010–m00020 → 1 block(s), ~5916 tokens saved. "
+    + "Excluded 1 message(s) carrying unrecoverable media (no stored bytes and no re-access handle in the message) "
+    + "from compression range — folding would destroy them permanently (billion-context#1188/#2609). "
+    + "Ref-based media (remote URL / file id) folds normally since #5620 with its handle recorded in the summary; "
+    + "inline images fold normally too and stay restorable via decompress({ imageRef }).] folded at 2032-06-18 09:30:10";
+  const unknownWarning = consumedCovered.replace("] folded", "; Unknown warning detail.] folded");
+  const errorWarning = consumedCovered.replace("] folded", "; Errors: failed to fold.] folded");
+  const truncatedCovered = consumedCovered.replace(" To rewrite or merge those blocks, reference them by block ID (b7..b7) instead.", "");
+  const untimestamped = consumedCovered.split("] folded")[0];
+
+  const badBodies = [
+    // Truncated / single-group / empty second group
+    "已完成",
+    "进度如下：\n\n- **现场记录**：\n  - `温度` 正常。",
+    "进度如下：\n\n- **现场记录**：\n  - `温度` 正常。\n\n- **后续任务**：",
+    "进度如下：\n\n- **现场记录**：\n  - `温度` 正常。\n\n- **后续任务**：\n\n明早验证。",
+    "进度如下：\n\n- **现场记录**：\n  - `温度` 正常。\n\n- **后续任务**：已完成。",
+    "进度如下：\n\n- **现场记录**：已完成。\n- **后续任务**：\n  - 检查 `种子`。",
+    // Mixing sub-item types or markers within a single group
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  1. 通过 `工具` 确认。"),
+    groupedListBody.replace("  2. **小组 2（`B`）**：处理 `水泵`。", "  - **小组 2（`B`）**：处理 `水泵`。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  * 通过 `工具` 确认。"),
+    groupedListBody.replace("- **后续任务（等待完成）**：", "* **后续任务（等待完成）**："),
+    // Ambiguous / wrong indentation, 3rd-level nesting, blank line violations, missing colon
+    groupedListBody.replace("  - `温度`", " - `温度`"),
+    groupedListBody.replace("  - `温度`", "   - `温度`"),
+    groupedListBody.replace("  - `温度`", "    - `温度`"),
+    groupedListBody.replace("  - `温度`", "\t- `温度`"),
+    groupedListBody.replace("  - `温度`", "  -     `温度`"),
+    groupedListBody.replace("  - `温度`", "  -`温度`"),
+    groupedListBody.replace("  - `水位` 正常。", "    - `水位` 正常。"),
+    groupedListBody.replace("- **现场记录（`A1` 检查）**：", "- **现场记录（`A1` 检查）**"),
+    groupedListBody.replace("- **现场记录（`A1` 检查）**：\n  - `温度`", "- **现场记录（`A1` 检查）**：\n\n  - `温度`"),
+    groupedListBody.replace("  - `温度` 正常，**已校准 `a`/`b`**。\n  - 通过", "  - `温度` 正常，**已校准 `a`/`b`**。\n\n  - 通过"),
+    groupedListBody.replace("  - `水位` 正常。\n\n- **后续任务", "  - `水位` 正常。\n\n\n- **后续任务"),
+    groupedListBody.replace("  2. **小组 2（`B`）**：处理 `水泵`。\n\n两组完成后", "  2. **小组 2（`B`）**：处理 `水泵`。\n两组完成后"),
+    groupedListBody.replace("  1. **小组 1（`A`）**", "  2. **小组 1（`A`）**"),
+    groupedListBody.replace("  2. **小组 2（`B`）**", "  3. **小组 2（`B`）**"),
+    groupedListBody.replace("  2. **小组 2（`B`）**", "  2) **小组 2（`B`）**"),
+    // Unclosed inline syntax / truncated closing line / numbered closing line
+    groupedListBody.replace("`a`/`b`**", "`a`/`b`"),
+    groupedListBody.replace("`工具`", "`工具"),
+    groupedListBody.replace("处理 `水泵`。", "查看 [文档](docs.md"),
+    groupedListBody.slice(0, -1),
+    groupedListBody.replace("两组完成后继续复核（记录 A/C/D）。注意：保留 `日志`，明早验证。", "3. 补充检查。"),
+    // Examples, quotes, code fences, diagnostics, embedded notices
+    groupedListBody.replace("已完成", "回执示例：已完成"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - 回执示例。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - > 引用内容"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ```txt\ncode\n```"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - 告警：温度异常。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - Error: sensor offline."),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - 写入失败。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - [System Error] busy."),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ⚠ 待处理"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ❌ 失败"),
+    groupedListBody + "\n\n[acp-status]",
+    groupedListBody + "\n\n📦 [ACP] Compre",
+  ];
+
+  const unsafeStreamingBodies = [
+    groupedListBody.replace("已完成", "回执示例：已完成"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - 回执示例。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ```txt\ncode\n```"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - 告警：温度异常。"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - Error: sensor offline."),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - [System Error] busy."),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ⚠ 待处理"),
+    groupedListBody.replace("  - 通过 `工具` 确认。", "  - ❌ 失败"),
+    groupedListBody + "\n\n[acp-status]",
+    groupedListBody + "\n\n📦 [ACP] Compre",
+    "> 引用内容",
+    "    indented code",
+    "~~~txt\ncode\n~~~",
+    "Example: output follows.",
+    "Warning: retry later.",
+    "错误：连接失败。",
+  ];
+
+  for (const phase of phases) {
+    for (const badReceipt of [overlapReceipt, deadReceipt, mediaReceipt, unknownWarning, errorWarning, truncatedCovered, untimestamped]) {
+      for (const body of ["已完成核对。", groupedListBody]) {
+        assert.equal(parseAcpNoticeItems("\n\n\n" + badReceipt + "\n" + body, phase), undefined, badReceipt);
+      }
+    }
+    for (const badBody of badBodies) {
+      assert.equal(parseAcpNoticeItems("\n\n\n" + compression + "\n" + badBody, phase), undefined, badBody);
+      if (phase === "complete") {
+        assert.equal(parseAcpNoticeItems("\n\n\n" + consumedCovered + "\n" + badBody, phase), undefined, badBody);
+      }
+    }
+    for (const badBody of unsafeStreamingBodies) {
+      assert.equal(parseAcpNoticeItems("\n\n\n" + consumedCovered + "\n" + badBody, phase), undefined, badBody);
+    }
+  }
+  for (const badTail of ["已完成。\n\n1. **未完成", "已完成。\n\n3. ", "已完成。\n\n1. [记录](notes.md"]) {
+    assert.equal(parseAcpNoticeItems("\n\n\n" + consumedCovered + "\n" + badTail, "complete"), undefined, badTail);
+  }
+});
+
+test("keeps a validated consumed compression card folded at every UTF-16 streaming boundary without swallowing later searches", () => {
+  for (const newline of endings) {
+    const raw = newline.repeat(3) + consumedCovered;
+    const trailing = newline + groupedListBody.replaceAll("\n", newline);
+    const full = raw + trailing;
+    // Every character boundary from the closed timestamp through the full body keeps the card folded.
+    for (let length = 0; length <= trailing.length; length++) {
+      const prefix = raw + trailing.slice(0, length);
+      const items = roundTrip(prefix, "streaming");
+      const card = compressionSchema.parse(items[0].data);
+      assert.equal(items[0].kind, "compression-notice");
+      assert.deepEqual(card.skippedRanges, [{ range: "m00010–m00020", reason: "consumed" }]);
+      assert.equal(card.trailingMarkdown, undefined);
+      if (trailing.slice(0, length).trim()) {
+        assert.deepEqual(items.map(item => item.kind), ["compression-notice", "receipt-markdown"]);
+        assert.equal(card.raw, raw);
+        assert.deepEqual(items[1].data, { markdown: trailing.slice(0, length) });
+      } else {
+        assert.deepEqual(items.map(item => item.kind), ["compression-notice"]);
+        assert.equal(card.raw, prefix);
+      }
+    }
+    // Complete phase still strictly accepts the complete body and rejects truncated prefixes.
+    const completeItems = roundTrip(full, "complete");
+    assert.deepEqual(completeItems.map(item => item.kind), ["compression-notice", "receipt-markdown"]);
+    assert.equal(parseAcpNoticeItems(raw + newline + "已完成", "complete"), undefined);
+    assert.equal(parseAcpNoticeItems(raw + trailing.slice(0, trailing.indexOf("  1.")), "complete"), undefined);
+
+    // A following sensitive search while streaming stays isolated as search-pending / query-free search.
+    const beforeSearch = raw + newline + "已完成核对。" + newline;
+    for (let length = "🔍".length; length <= secret.length; length++) {
+      const items = roundTrip(beforeSearch + secret.slice(0, length), "streaming");
+      assert.deepEqual(items.map(item => item.kind), ["compression-notice", "receipt-markdown", "activity-notice"]);
+      const entry = activityNoticeSchema.parse(items[2].data);
+      assert.equal(entry.kind, length === secret.length ? "search" : "search-pending");
+      if (entry.kind === "search") assert.equal(entry.pendingSearch, true);
+      assert.doesNotMatch(JSON.stringify(items[1].data), /api_key=/);
+    }
+  }
+});

@@ -1,7 +1,8 @@
 import type { PluginTimelineData, PluginTimelineItem } from "@getpaseo/plugin";
 import { hasCredentialHint, parseActivityNotice, parsePendingSearchPrefix } from "./activity-notice.ts";
 import {
-  parseCompression, parseCompressionBeforeMarkdown, parseTrailingCompression, type CompressionNotice,
+  isCompressionFollowupMarkdown, parseCompression, parseCompressionBeforeMarkdown, parseTrailingCompression,
+  type CompressionNotice,
 } from "./compression.ts";
 import { parseFailureNotice } from "./failure-notice.ts";
 import { parseOverviewNotice } from "./overview-notice.ts";
@@ -160,11 +161,13 @@ function isBody(
     // Reuse list, indentation and warning checks for legacy mixed cards
     // occurring inside a longer sequence.
     if (parseCompressionBeforeMarkdown(previous.raw + markdown)) return true;
-    if (previous.mediaCounts.length || previous.skippedRanges?.some(skip => skip.reason !== "protected")) return false;
+    if (previous.mediaCounts.length
+      || previous.skippedRanges?.some(skip => skip.reason !== "protected" && skip.reason !== "consumed")) return false;
     // A colon can introduce a separate Markdown paragraph. Keep ambiguous
     // compact lists and incomplete sections with the stricter legacy parser.
     const intro = /^[\p{L}\p{N}][^\r\n]*[:：][ \t]*(?=\r?\n)/u.exec(visible);
     if (intro) {
+      if (!previous.protectedGroups && isCompressionFollowupMarkdown(markdown)) return true;
       const rest = visible.slice(intro[0].length);
       if (/\bdiagnostic\b/i.test(intro[0])) return false;
       if (!paragraphBreak.test(rest) && !/^\r?\n\|[^\r\n]*\|\r?\n\|[ \t:|-]+\|/.test(rest)) return false;
@@ -180,6 +183,15 @@ function isBody(
   const last = visible.slice(visible.lastIndexOf("\n") + 1);
   return /^(?:#{1,6}[ \t]+|[-*+] +|\d+[.)] +|\|.*\||\*\*.+\*\*$)/.test(last)
     || sentenceEnd.test(last);
+}
+
+function isSafeConsumedCompression(notice: CompressionNotice | undefined): boolean {
+  return Boolean(
+    notice && !notice.noop && notice.foldedAt && !notice.hasOtherWarnings
+    && !notice.mediaCounts.length && !notice.protectedGroups
+    && notice.skippedRanges?.some(skip => skip.reason === "consumed")
+    && notice.skippedRanges.every(skip => skip.reason === "consumed" || skip.reason === "protected"),
+  );
 }
 
 function markdownItem(markdown: string): PluginTimelineItem {
@@ -292,7 +304,7 @@ export function parseAcpNoticeItems(
   if (!lastRaw) return;
   const tail = text.slice(cursor, unverified);
   const hasTail = Boolean(tail.trim());
-  const growing = privateSearch && phase === "streaming";
+  const growing = phase === "streaming" && (privateSearch || isSafeConsumedCompression(previous));
   if (hasTail && !isBody(tail, previous, growing ? "growing" : "trailing")) return;
   if (unverified < text.length || hasTail) {
     items.push(markdownItem(text.slice(cursor)));

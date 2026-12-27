@@ -633,6 +633,7 @@ function hasCompleteSections(text: string): boolean {
 }
 
 const nestedNumbered = /^( {2,5})(\d{1,9})([.)]) {1,4}(\S.*)/;
+const nestedBullet = /^( {2,5})([-+*]) {1,4}(\S.*)/;
 const embeddedErrorWord = /(?:\berrors?\b|错误)(?![ \t]*(?:\*\*[ \t]*)?(?:[:：—–]|-[ \t]))/gi;
 
 // Inside a structured nested numbered item, keep diagnostic, failure, warning
@@ -672,37 +673,70 @@ function hasList(text: string, raw: string): boolean {
   const childColumns: number[] = [];
   let topLevelBullets = 0;
   let nestedIndent = 0;
+  let nestedKind: "" | "ordered" | "unordered" = "";
   let nestedOrder = 0;
-  let nestedPunct = "";
+  let nestedMarker = "";
+  let nestedCount = 0;
+  let hasFlatTopLevel = false;
+  let groupedMode = false;
   for (const [i, line] of lines.entries()) {
     if (!line) continue;
     const rawLine = rawLines[i];
     if (unordered) {
       const top = bullet.exec(line);
       if (top) {
-        if (line[0] !== lines[0][0] || lines[i - 1] === "" || !safeLine(top[1]) || diagnostic.test(rawLine)) {
+        if (line[0] !== lines[0][0] || !safeLine(top[1]) || diagnostic.test(rawLine)) {
           return false;
+        }
+        if (i > 0) {
+          if (lines[i - 1] === "") {
+            if (lines[i - 2] === "" || !nestedCount || hasFlatTopLevel) return false;
+            groupedMode = true;
+          } else if (!nestedCount) {
+            if (groupedMode) return false;
+            hasFlatTopLevel = true;
+          }
         }
         topLevelBullets++;
         nestedIndent = /[:：]$/.test(stripBold(top[1]).trimEnd()) ? line.length - top[1].length : 0;
+        nestedKind = "";
         nestedOrder = 0;
-        nestedPunct = "";
+        nestedMarker = "";
+        nestedCount = 0;
         continue;
       }
       const nested = nestedIndent ? nestedNumbered.exec(line) : null;
       if (nested) {
         if (lines[i - 1] === "" || nested[1].length !== nestedIndent) return false;
+        if (nestedKind && nestedKind !== "ordered") return false;
         if (nested[2].startsWith("0") || Number(nested[2]) !== nestedOrder + 1) return false;
-        if (nestedPunct && nested[3] !== nestedPunct) return false;
+        if (nestedMarker && nested[3] !== nestedMarker) return false;
         const body = nested[4];
         const rawBody = rawLine.slice(line.length - body.length);
         if (!safeLine(body) || !hasSafeNestedBody(rawBody, stripBold(body))) return false;
+        nestedKind = "ordered";
         nestedOrder++;
-        nestedPunct = nested[3];
+        nestedMarker = nested[3];
+        nestedCount++;
+        continue;
+      }
+      const subBullet = nestedIndent ? nestedBullet.exec(line) : null;
+      if (subBullet) {
+        if (lines[i - 1] === "" || subBullet[1].length !== nestedIndent) return false;
+        if (nestedKind && nestedKind !== "unordered") return false;
+        if (hasFlatTopLevel || (nestedMarker && subBullet[2] !== nestedMarker)) return false;
+        const body = subBullet[3];
+        const rawBody = rawLine.slice(line.length - body.length);
+        if (!safeLine(body) || !hasSafeNestedBody(rawBody, stripBold(body))) return false;
+        nestedKind = "unordered";
+        nestedMarker = subBullet[2];
+        nestedCount++;
+        groupedMode = true;
         continue;
       }
       // A separate closing sentence must not be a truncated next item.
       return topLevelBullets >= 2 && lines[i - 1] === "" && i === lines.length - 1
+        && (!groupedMode || (!hasFlatTopLevel && nestedCount > 0))
         && !/^\d+[.)]/.test(line) && /^[\p{L}\p{N}].*[。！？.!?]$/u.test(line)
         && safeLine(line) && !diagnostic.test(rawLine);
     }
@@ -727,7 +761,7 @@ function hasList(text: string, raw: string): boolean {
     }
     childColumns.push(line.length - item[1].length);
   }
-  return !unordered || topLevelBullets >= 2;
+  return !unordered || (topLevelBullets >= 2 && (!groupedMode || (!hasFlatTopLevel && nestedCount > 0)));
 }
 
 function startsWithProseParagraph(text: string): boolean {
@@ -754,6 +788,11 @@ function startsWithProseParagraph(text: string): boolean {
   }
   if (introducesBlock) return hasList(outside, text);
   return !codeFirst || /\p{L}{2}/u.test(outside.split(/\r?\n\r?\n/, 1)[0]);
+}
+
+export function isCompressionFollowupMarkdown(markdown: string): boolean {
+  if (otherNotice.test(markdown) || possibleWarning.test(markdown)) return false;
+  return startsWithBoldParagraph(markdown) || startsWithProseParagraph(markdown);
 }
 
 export function parseCompressionBeforeMarkdown(text: string): CompressionNotice | undefined {
