@@ -1,14 +1,16 @@
 Billion Context 通过本地 `bili` 代理压缩 Paseo 交互式会话的上下文。输入 `/bili` 可查看上下文用量、压缩块和缓存命中率。历史回放会跳过代理接入。
 
-**[安装 kogekiplay/billion-context 兼容版](https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.zh-CN.md)** · 可选社区版，可与原版共存。
+需要 Paseo 0.21.2 或更高版本，并登录所用 CLI。插件默认在 daemon 主机上托管一个共享的 `bili` 进程。可使用已有的 [billion-context](https://github.com/ranxianglei/billion-context) 程序，也可连接主机回环地址上的可信外部 `bili` HTTP 代理。
+
+在 macOS、Linux 和 Windows 上安装维护版需要主机具备 Node.js 22.18 或更高版本和 npm。Codex 和 Claude Code 接入也需要 Node.js 22.18 或更高版本。在插件设置中选择「插件托管」并保存。「检查更新」会查询 GitHub 上 `kogekiplay/billion-context` 的稳定发布版。「打开设置时检查更新」默认关闭，开启并保存后，每次打开设置只查询发布信息。
+
+请先等共享代理空闲。只有明确点击「安装并切换维护版」或对应版本的安装、升级按钮，才会下载安装。主机会校验 GitHub 发布包的 SHA-256，从 npm 仓库获取锁定的依赖并禁用安装脚本。这些请求不含会话内容。
+
+插件会保存新路径，可能重启代理。各版本独立安装，保留手工安装的程序。维护版默认使用 `dev` 通道，历史留在原目录，切换前请核对会话目录。切换后在「概览」检查代理状态，回滚时恢复原程序路径。[安装与回滚指南](https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.zh-CN.md)
 
 `acp_status` 概览分列显示上游计费输入和本地估算。展开后可查看上下文构成、有效压缩块、可压缩范围及原文。有整块恢复记录时，详情还会显示恢复次数。Bili 无法再解压的归档块单独计数。如果会话历史发生变化且原因尚未确认，通知会提示先核对客户端自动压缩与插件设置。独立显示的未压缩范围视图可折叠为一行。展开后可查看各个范围、受保护的无编号消息数量和原文。
 
 聊天中的压缩块列表、搜索结果和块展开记录都可以折叠。压缩通知会说明哪些消息已保留，哪些范围因编号失效、范围重叠或先前已压缩而跳过。识别到回复开头或末尾的完整压缩回执时，聊天界面可以单独折叠回执，保留正文中的标题、进展说明、行内代码、加粗文字和模型过载提示。要查看受保护消息的历史引文，请打开原始通知。独立的压缩失败通知会区分已确认失效的消息编号和未知编号（`stale-ref`）。展开可查看相关编号和失败原因。遇到未知编号时，请根据最新的 `acp_status` 结果核对候选范围。若 Gemini 提示缺少 `thought_signature`，通知会给出恢复建议。通知支持简体中文和英文。
-
-插件默认在 daemon 主机上启动一个共享进程，也可连接该主机回环地址上已有的可信 `bili` HTTP 代理。
-
-需要 Paseo 0.21.2 或更高版本，daemon 主机上需另备 [billion-context](https://github.com/ranxianglei/billion-context)，并登录所用 CLI。macOS 验证环境使用 `bili` 0.1.219 和 `agy` 1.5.30。Codex 和 Claude Code 接入需要 Node.js 22.18 或更高版本。
 
 **Windows 需插件 0.2.8 或更高版本。** 在 Windows 11、Paseo 0.21.5 和 Node.js 26.13 上已实测托管代理启动、插件重载后旧进程退出且仅保留一个实例、Codex `app-server` 握手和 Claude Code 参数透传。另用真实 `codex.exe` 连接本地模拟上游，验证了工具注入和回复流程。未在 Windows 上验证真实模型回答或 `agy`。Windows 不保证通过 POSIX 信号优雅退出。
 

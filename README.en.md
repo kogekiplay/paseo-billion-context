@@ -14,9 +14,7 @@ The screenshots use sample data. Actual usage and cache hit rates vary by sessio
 
 ## Install
 
-**[Install the kogekiplay/billion-context compatibility fork](https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.md)** · This optional community build can coexist with upstream bili.
-
-Requires Paseo 0.21.2 or later and a separate copy of billion-context (`bili`) on the daemon host. Tested on macOS with Paseo 0.21.2, `agy` 1.5.30 and `bili` 0.1.219. Sign in to your CLI first and verify it works in Paseo. Codex and Claude Code integration requires Node.js 22.18 or later. Run the following on the **daemon host**.
+Requires Paseo 0.21.2 or later. Sign in to your CLI and verify it works in Paseo. You can install the maintained `bili` build from plugin settings, use an existing executable or connect to an external proxy. The in-plugin installer needs Node.js 22.18 or later and npm on the **Paseo daemon host**. Codex and Claude Code routing also requires Node.js 22.18 or later. Tested on macOS with Paseo 0.21.2, `agy` 1.5.30 and `bili` 0.1.219.
 
 **Windows requires plugin 0.2.8 or later.** Tests on Windows 11 with Paseo 0.21.5 and Node.js 26.13 confirmed managed proxy startup, a single running instance after plugin reload with the old process gone, the Codex `app-server` handshake and Claude Code argument forwarding. Tests with the actual `codex.exe` and a local mock upstream also verified tool injection and response handling. Windows testing did not cover live model replies or `agy`. Graceful shutdown via POSIX signals is not guaranteed on Windows.
 
@@ -24,14 +22,29 @@ Codex and Claude Code are off by default. Enable each as needed in plugin settin
 
 The plugin launches native `.exe` files directly and resolves standard npm shims to their entry points. Custom scripts may fail to launch without a fallback. Automatic proxy detection reads environment variables on all platforms and checks system proxy settings only on macOS.
 
-Follow the guide to install and verify the fork. Alternatively, install upstream bili globally with `npm install -g billion-context@0.1.219` and check `bili --version`. Then install the plugin.
+Check the CLI and install the plugin on the daemon host.
 
 ```sh
 agy --version  # or codex --version, claude --version
 paseo plugin install git:kogekiplay/paseo-billion-context
 ```
 
-Allow **Billion Context** in your Paseo client. Only install trusted plugins as their code runs on the host and client. In **Settings → Plugins → Billion Context → Overview**, verify that the proxy is online and check the upstream source. For the fork, set **bili executable** to the absolute path printed by the guide.
+Allow **Billion Context** in your Paseo client. Only install trusted plugins as their code runs on the host and client.
+
+### Install or update the maintained bili build
+
+If you have existing sessions, record the original **bili executable** and check the data directory first. The fork defaults to the `dev` channel. History stays in its original directory. For a manual installation, follow the steps for `paseo-0.1.219-8` and save the printed absolute path in **bili executable**. [Installation, session data and rollback guide](docs/install-bili.md)
+
+1. Select the target host and open **Settings → Plugins → Billion Context → Settings**. Under **Proxy**, choose **Managed** and save.
+2. Under **Maintained bili build**, click **Check updates** for stable `kogekiplay/billion-context` releases on GitHub. **Check for updates on open** is off by default. Enable it and save to check only release metadata when opening settings.
+3. Wait for the shared proxy to be idle. Click **Install maintained fork**, **Install & switch to…** or **Upgrade to…** to authorize the download and switch. You can skip the initial check. Keep settings open until the plugin saves the path. Switching may restart the proxy. If compression was off, enable it separately when needed.
+4. Start the proxy if needed. In **Overview**, confirm **Online**, the version and the upstream source. To roll back when idle, click **Restore previous** or save the original **bili executable** value.
+
+The host verifies the GitHub archive’s SHA-256 and runs `npm ci --ignore-scripts` against the npm registry using `server/bili-runtime/package-lock.json`. Dependency changes require a compatible plugin update. Each version gets its own directory under `plugin`, separate from manual installations. Check and installation requests exclude conversation content.
+
+To use upstream bili instead, run `npm install -g billion-context@0.1.219` on the host, verify `bili --version` and set **bili executable** to `bili`.
+
+### Verify a session
 
 Open a new session for an enabled provider. Ask the model to call `acp_status` and report the window and compressed block count. Type `/bili` or choose **Context compression** in the command center. Zero blocks are normal in a short conversation. A status query inspects the session. Compression follows bili's own policy. An empty cache sample displays as a dash.
 

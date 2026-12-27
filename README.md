@@ -16,9 +16,7 @@
 
 ## 安装
 
-**[安装 kogekiplay/billion-context 兼容版](https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.zh-CN.md)** · 可选社区版，可与原版共存。
-
-需要 Paseo ≥ 0.21.2。在 **Paseo daemon 所在主机** 上单独准备 billion-context（`bili`）。已在 macOS 上使用 Paseo 0.21.2、`agy` 1.5.30 和 `bili` 0.1.219 验证。Codex 和 Claude Code 接入需要主机安装 Node.js ≥ 22.18。先确认所用 CLI 已登录且能在 Paseo 中正常运行。
+需要 Paseo ≥ 0.21.2。先确认所用 CLI 已登录且能在 Paseo 中正常运行。可在插件设置中安装维护版 `bili`，也可使用已有程序或外部代理。插件内安装和 Codex、Claude Code 接入都需要 **Paseo daemon 所在主机** 安装 Node.js ≥ 22.18。插件内安装还需要 npm。已在 macOS 上使用 Paseo 0.21.2、`agy` 1.5.30 和 `bili` 0.1.219 验证。
 
 **Windows 需插件 0.2.8 或更高版本。** 在 Windows 11、Paseo 0.21.5 和 Node.js 26.13 上已实测托管代理启动、插件重载后旧进程退出且仅保留一个实例、Codex `app-server` 握手和 Claude Code 参数透传。另用真实 `codex.exe` 连接本地模拟上游，验证了工具注入和回复流程。未在 Windows 上验证真实模型回答或 `agy`。Windows 不保证通过 POSIX 信号优雅退出。
 
@@ -26,17 +24,33 @@ Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次�
 
 插件可直接启动原生 `.exe`，也可解析标准 npm 启动脚本对应的入口。自定义脚本可能启动失败，不保证自动回退。自动代理检测在各平台读取环境变量，仅在 macOS 额外读取系统代理设置。
 
-兼容版请按指南安装并验证。也可选择上游原版，用 `npm install -g billion-context@0.1.219` 全局安装，再运行 `bili --version`。选好版本后安装插件。
+在 daemon 主机上检查 CLI 并安装插件。
 
 ```sh
 agy --version  # 或 codex --version、claude --version
 paseo plugin install git:kogekiplay/paseo-billion-context
 ```
 
-1. 在 Paseo 客户端允许加载 **Billion Context**。插件代码在主机与客户端运行，仅安装可信来源。
-2. 打开「设置 → 插件 → Billion Context → 概览」，确认显示「运行中」，检查上游代理来源。使用兼容版时，将指南中打印的绝对路径填入「bili 程序」。
-3. 在「接入范围」启用需要的类型。新建对应会话，发送「请调用内置 acp_status，报告上下文窗口和压缩块数」。再输入 `/bili`，或在命令中心选择「上下文压缩」。
-4. 新会话压缩块为 0 属正常现象。`acp_status` 查询状态，`bili` 会随对话增长按自身策略提供压缩。首次请求可能没有缓存样本，面板显示「—」。
+在 Paseo 客户端允许加载 **Billion Context**。插件代码在主机与客户端运行，仅安装可信来源。
+
+### 安装或更新维护版 bili
+
+已有会话时，先记录「bili 程序」原值并核对数据目录。维护版默认使用 `dev` 通道，插件不会迁移历史。手动安装可沿用固定版本 `paseo-0.1.219-8` 的步骤，将打印的绝对路径填入「bili 程序」并保存。[安装、数据目录与回滚指南](docs/install-bili.zh-CN.md)
+
+1. 在目标主机打开「设置 → 插件 → Billion Context → 设置」，在「代理」选择「插件托管」并保存。
+2. 在「维护版 bili」点击「检查更新」，查询 GitHub 上 `kogekiplay/billion-context` 的稳定发布版。「打开设置时检查更新」默认关闭，开启并保存后，打开设置只查询发布信息。
+3. 等共享代理空闲，点击「安装并切换维护版」或相应版本的安装、升级按钮。可跳过上一步直接安装。只有明确点击才会下载并切换。保持设置页打开，等插件保存路径。切换可能重启代理，不会自动开启压缩。
+4. 按需启动代理，在「概览」确认「运行中」、版本和上游代理来源。需回滚时，等代理空闲后点击「切回原路径」，或在「bili 程序」填回原值并保存。
+
+主机校验 GitHub 发布包的 SHA-256，按 `server/bili-runtime/package-lock.json` 用 `npm ci --ignore-scripts` 从 npm 官方仓库安装锁定依赖。依赖变化需先更新插件以适配。安装按版本写入独立的 `plugin` 子目录，保留手工安装。检查和安装请求不含会话内容。
+
+也可在主机用 `npm install -g billion-context@0.1.219` 全局安装上游原版，运行 `bili --version` 核对后，将「bili 程序」设为 `bili`。
+
+### 验证会话
+
+在「接入范围」启用需要的类型。新建对应会话，发送「请调用内置 acp_status，报告上下文窗口和压缩块数」。再输入 `/bili`，或在命令中心选择「上下文压缩」。
+
+新会话压缩块为 0 属正常现象。`acp_status` 查询状态，`bili` 会随对话增长按自身策略提供压缩。首次请求可能没有缓存样本，面板显示「—」。
 
 独立显示的 `acp_status` 未压缩范围视图可折叠为一行。展开后可查看各个范围、受保护的无编号消息数量和原文。
 

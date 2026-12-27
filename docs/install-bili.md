@@ -2,7 +2,24 @@
 
 [简体中文](install-bili.zh-CN.md)
 
-> **Existing sessions? Check the sessions directory before switching.** Even builds with the same version can lose sight of earlier compression state. Fresh installs need no migration. After checking the version, skip to “Start, check and roll back”.
+> **Existing sessions? [Check the directory and back up your data](#check-the-data-directory-before-switching) before clicking install.** The fork defaults to the `dev` channel (`billion-context-dev/sessions`). Upstream defaults to `billion-context/sessions`. The installer leaves history in place. Even builds with the same version can lose sight of earlier compression state.
+
+## Install or update from plugin settings
+
+The **Paseo daemon host** needs Node.js 22.18 or later and npm. These controls apply to **Managed** mode. The operator of an external proxy handles its updates.
+
+1. Select the target host and open **Settings → Plugins → Billion Context → Settings**. Under **Proxy**, choose **Managed**, record the original **bili executable** value and save any pending changes.
+2. Under **Maintained bili build**, click **Check updates**. The host checks stable GitHub Releases for `kogekiplay/billion-context` and compares full `paseo-X.Y.Z-N` build numbers. **Check for updates on open** is off by default. Enable it and save to query release metadata each time you open settings. This check never downloads or installs software.
+3. Wait for all requests through the shared proxy to finish. Click **Install maintained fork**, **Install & switch to…** or **Upgrade to…** to authorize the download, installation and switch. You can skip the initial check. The installer checks the latest stable release again. Keep settings open until the plugin saves the path.
+4. Switching can restart the shared proxy. If compression was off, enable it when needed. If you stopped the proxy manually, click **Start** in **Overview**. Confirm **Online**, the address, version and upstream source. For existing sessions, [verify compression state](#start-check-and-roll-back).
+
+**Configured** reflects the executable path. The installer blocks a downgrade when it recognizes a newer maintained build. A plain `bili` command or an unfamiliar path appears as **Custom or unrecognized**. If the proxy is busy, its activity is unknown, or settings have changed or contain unsaved edits, the plugin skips the switch. Check the current path, save or reload settings and retry when idle.
+
+**Download and verification.** Checks contact only `api.github.com`. For a new installation, the host fetches the prebuilt archive from GitHub and its release asset CDN, verifies its size and SHA-256, then runs `npm ci --ignore-scripts` with the plugin’s `server/bili-runtime/package-lock.json`. It fetches locked dependencies from `registry.npmjs.org` with lifecycle scripts disabled. The plugin verifies package metadata and the entry point and runs `--version`. Dependency changes require a compatible plugin update. GitHub and npm receive release and package requests without conversation content or model credentials.
+
+**Location and rollback.** Each version goes in `~/.local/share/paseo-bili/plugin/<version>` on macOS and Linux or `%LOCALAPPDATA%\PaseoBili\plugin\<version>` on Windows. Manual installations and earlier builds stay on disk. To roll back when idle, click **Restore previous** if available, or restore the original **bili executable** value and save. If you changed the sessions directory, restore its configuration too and repeat the checks.
+
+## Install paseo-0.1.219-8 manually
 
 [kogekiplay/billion-context](https://github.com/kogekiplay/billion-context/tree/paseo-0.1.219-8) is an optional community fork of upstream v0.1.219. It includes the Gemini turn integrity fix from [upstream PR #7915](https://github.com/ranxianglei/billion-context/pull/7915). Duplicate tool results can leave parallel Gemini calls without signatures during replay. This build restores a split batch only when it can verify the original calls and their matching results. It also addresses a Codex WebSocket `response.interrupt` race. Other signature and interruption errors can still occur.
 
@@ -10,9 +27,7 @@ Some CloudCode requests label tool results as `model`. Build `-8` retains suppor
 
 Build `-8` keeps the large-request fix from `-7` and reads large Codex Responses HTTP requests one `input` item at a time. When a long session falls back from WebSocket to HTTP, Bili can compress the history without decoding the entire request into one string. If a single field, an input item or the payload prepared for forwarding still exceeds the Node.js string length limit, Bili returns HTTP 413 locally (`responses_string_too_long`, `x-bili-retryable: false`). Do not retry the same request unchanged. Large requests can still exhaust memory.
 
-Use Node.js 22.18+ and npm on the **Paseo daemon host**. The commands install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-8). These commands leave your global CLI intact and require no Git checkout.
-
-We recommend the prebuilt `paseo-0.1.219-8` Release archive instead of the fork’s default branch. The archive’s SHA-256 is
+Use Node.js 22.18 or later and npm on the daemon host to install the prebuilt archive from the [GitHub Release](https://github.com/kogekiplay/billion-context/releases/tag/paseo-0.1.219-8). The commands leave your global CLI intact and require no Git checkout. The archive’s SHA-256 is
 
 ```text
 42d88ca99036c43498e5aa78ec62ffaed12c4424f48df28d7f5f90a78657943f
@@ -20,7 +35,7 @@ We recommend the prebuilt `paseo-0.1.219-8` Release archive instead of the fork�
 
 The commands download to a temporary directory and verify SHA-256 before installation. If the destination exists or any step fails, stop and keep the existing installation.
 
-## macOS / Linux
+### macOS / Linux
 
 ```sh
 prefix="$HOME/.local/share/paseo-bili/0.1.219-8"
@@ -42,7 +57,7 @@ bin="$prefix/node_modules/.bin/bili"
 )
 ```
 
-## Windows PowerShell
+### Windows PowerShell
 
 ```powershell
 $prefix = Join-Path $env:LOCALAPPDATA 'PaseoBili\0.1.219-8'
@@ -79,7 +94,8 @@ The plugin launches native `.exe` files directly and resolves standard npm shims
 
 ## Verify, switch and roll back
 
-Check the first line of `--version`. This build reports `0.1.219 (b5f65254)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
+For a manual installation of `paseo-0.1.219-8`, check the first line of `--version`. This build reports `0.1.219 (b5f65254)`. Upstream reports `0.1.219 (9c4e7d4b)`. Only switch if the fork’s fingerprint matches.
+
 ### Check the data directory before switching
 
 On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.local/share` under the home directory of the account running the Paseo daemon. The Windows installation path does not determine the data location.
@@ -89,14 +105,14 @@ On macOS, Linux and Windows, the data root is `XDG_DATA_HOME` or, if unset, `.lo
 | Upstream v0.1.219 (`9c4e7d4b`) | `main` | `billion-context/sessions` |
 | Community paseo-0.1.219-8 (`b5f65254`) | `dev` | `billion-context-dev/sessions` |
 
-Public builds `-1`, `-2`, `-3`, `-5`, `-6`, `-7` and `-8` all use the `dev` channel. Build `-4` was an internal candidate and has no public release. If both builds open the same `index.db`, no migration or path change is needed. Keep the old executable for rollback.
+Public builds `-1`, `-2`, `-3`, `-5`, `-6`, `-7` and `-8` all use the `dev` channel. If both builds open the same `index.db`, no migration or path change is needed. Keep the old executable for rollback.
 
 `BILI_SESSIONS_DIR` takes precedence over `sessions.dir` in the bili config, followed by the default above. The managed process inherits the daemon’s environment. Changing a terminal variable does not affect a running daemon. Check the host, account, executable, port and listening PID, then identify the `index.db` that instance actually opens. Record your settings, the block count of an existing session and its recent forwarded request sizes.
 
 ### Back up and preserve session state
 
 1. Wait for all shared requests to finish. Stop the managed proxy in `/bili`. Confirm the process has exited, the port is free and no other instance is writing. Back up the config and the entire sessions directory together, including `index.db`, any `index.db-wal` and `index.db-shm`, and other files. Never copy just the live database or mix WAL files from different snapshots.
-2. Run the command below for each existing database using the executable installed above. Enter the verified absolute sessions directory. The override applies only to the backup process. `bili storage backup` uses SQLite `VACUUM INTO` to capture committed WAL data in a consistent snapshot and runs `quick_check`. The `backups` subdirectory retains the newest 3 snapshots by default. The examples keep 5 and prune older snapshots. First save any backups you need to keep elsewhere with restricted access. Verify success before proceeding.
+2. For a SQLite snapshot of each database, the examples below use `$bin` from the manual installation above. If using an existing build that supports `storage backup`, set `$bin` to its absolute path first (the JS entry point on Windows). Enter the verified absolute sessions directory. The override applies only to the backup process. `bili storage backup` uses SQLite `VACUUM INTO` to capture committed WAL data in a consistent snapshot and runs `quick_check`. The `backups` subdirectory retains the newest 3 snapshots by default. The examples keep 5 and prune older snapshots. First save any backups you need to keep elsewhere with restricted access. Verify success before proceeding.
 
 macOS / Linux
 
@@ -141,7 +157,7 @@ Replace the example with the full absolute directory path. Omit the filename, ho
 
 ### Start, check and roll back
 
-In **Settings → Plugins → Billion Context → bili executable**, paste the absolute path printed by the installation commands without quotes, `node` or arguments. Save and start if needed. Confirm a single expected instance on the same port, then check health, version and the actual database path. Managed launches use `--no-auto-update`.
+The in-plugin installer saves the executable path for you. For a manual installation, paste the absolute path printed by the commands into **Settings → Plugins → Billion Context → Settings → Proxy → bili executable** without quotes, `node` or arguments, then save. Start if needed. Confirm a single expected instance on the same port, then check health, version and the actual database path. Managed launches use `--no-auto-update`.
 
 Reopen the old session and compare block counts and forwarded request sizes during normal use. If previously present blocks drop to zero, requests grow unexpectedly, `context_length_exceeded` appears or the client repeatedly reconnects, pause retries and recheck the directory and instance. Health and version alone cannot confirm continuity.
 

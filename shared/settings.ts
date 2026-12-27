@@ -34,6 +34,7 @@ export const settingsSchema = z.object({
   codexUpstream: z.enum(["configured", "chatgpt", "api"]).default("configured"),
   claude: z.boolean().default(false),
   mode: z.enum(["managed", "external"]).default("managed"),
+  biliCheckUpdates: z.boolean().default(false),
   binary: z.string().trim().max(1024).regex(/^(?:bili|(?:\/|[A-Za-z]:[\\/])[^\0\r\n]+)$/).default("bili"),
   port: z.number().int().min(0).max(65535).refine((v) => v === 0 || v >= 1024).default(0),
   externalUrl: z.string().trim().refine((v) => origin(v, ["http:"], true),

@@ -1,11 +1,16 @@
-import { useState } from "react";
+import { useRef, useState, type MutableRefObject } from "react";
 import { View } from "react-native";
-import { openExternalUrl, useSettings, useTranslation, type SettingsState } from "@getpaseo/plugin/client";
+import {
+  openExternalUrl, useSettings, useTranslation, type PluginSurfaceProps, type SettingsState,
+} from "@getpaseo/plugin/client";
 import {
   Loading, SettingsAction, SettingsCard, SettingsInput,
   SettingsSection, SettingsSelect, SettingsSwitch, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { settingsDefinition, settingsSchema, type Settings } from "../shared/settings.ts";
+import {
+  BiliInstallSection, useBiliInstallController, type BiliInstallController, type DraftStatus,
+} from "./bili-install.tsx";
 import { messages } from "./messages.ts";
 
 type Ready = Extract<SettingsState<typeof settingsSchema>, { status: "ready" }>;
@@ -14,9 +19,11 @@ type Draft = Omit<Settings, "port"> & { port: string };
 const BILI_FORK_GUIDE_ZH_URL = "https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.zh-CN.md";
 const BILI_FORK_GUIDE_EN_URL = "https://github.com/kogekiplay/paseo-billion-context/blob/main/docs/install-bili.md";
 
-export function SettingsScreen() {
+export function SettingsScreen(surface: Partial<PluginSurfaceProps> = {}) {
   const { t } = useTranslation(messages);
   const state = useSettings(settingsDefinition);
+  const draftStatusRef = useRef<DraftStatus>({ dirty: false, managed: true });
+  const installer = useBiliInstallController(state, draftStatusRef);
   if (state.status === "loading") return <Loading />;
   if (state.status !== "ready") {
     return (
@@ -29,10 +36,23 @@ export function SettingsScreen() {
       </SettingsCard>
     );
   }
-  return <Form key={state.revision} state={state} />;
+  return (
+    <Form
+      key={state.revision}
+      state={state}
+      installer={installer}
+      draftStatusRef={draftStatusRef}
+      surface={surface}
+    />
+  );
 }
 
-function Form({ state }: { state: Ready }) {
+function Form({ state, installer, draftStatusRef, surface }: {
+  state: Ready;
+  installer: BiliInstallController;
+  draftStatusRef: MutableRefObject<DraftStatus>;
+  surface: Partial<PluginSurfaceProps>;
+}) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const [draft, setDraft] = useState<Draft>({ ...state.values, port: String(state.values.port) });
@@ -40,6 +60,11 @@ function Form({ state }: { state: Ready }) {
     (value: Draft[K]) => setDraft((current) => ({ ...current, [key]: value }));
   const managed = draft.mode === "managed";
   const manual = managed && draft.upstreamMode === "manual";
+  const dirty = draft.port !== String(state.values.port)
+    || (Object.keys(state.values) as (keyof Settings)[]).some(
+      (key) => key !== "port" && draft[key] !== state.values[key],
+    );
+  draftStatusRef.current = { dirty, managed };
 
   // Ignore unfinished edits in fields hidden by a change of mode.
   const parsed = settingsSchema.safeParse({
@@ -47,6 +72,7 @@ function Form({ state }: { state: Ready }) {
     port: managed ? (/^\d+$/.test(draft.port) ? Number(draft.port) : NaN) : state.values.port,
     target: draft.antigravity ? draft.target : state.values.target,
     binary: managed ? draft.binary : state.values.binary,
+    biliCheckUpdates: managed ? draft.biliCheckUpdates : state.values.biliCheckUpdates,
     externalUrl: managed ? state.values.externalUrl : draft.externalUrl,
     upstreamMode: managed ? draft.upstreamMode : state.values.upstreamMode,
     upstreamProxy: manual ? draft.upstreamProxy : state.values.upstreamProxy,
@@ -118,6 +144,19 @@ function Form({ state }: { state: Ready }) {
           {manual && input("upstreamProxy", t("upstreamProxyHint"))}
         </SettingsCard>
       </SettingsSection>
+
+      {managed && (
+        <BiliInstallSection
+          controller={installer}
+          state={state}
+          dirty={dirty}
+          checkUpdates={draft.biliCheckUpdates}
+          onCheckUpdatesChange={change("biliCheckUpdates")}
+          theme={surface.theme}
+          host={surface.host}
+          layout={surface.layout}
+        />
+      )}
 
       {managed && (
         <SettingsSection title={t("limits")}>

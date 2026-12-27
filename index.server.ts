@@ -1,6 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { biliInstallRpc } from "./shared/bili-install.ts";
 import { controlRpc, sessionRpc, statusRpc, type Status } from "./shared/contracts.ts";
 import { DEFAULT_SETTINGS, settingsDefinition } from "./shared/settings.ts";
+import { createBiliInstaller } from "./server/bili-install.ts";
 import { ProxyManager } from "./server/proxy.ts";
 import { enabledFor, inject, overrideField, providers, sessionOverride } from "./server/providers.ts";
 import { cliLaunch, directCodex } from "./server/launch.ts";
@@ -20,6 +22,7 @@ export default function contribute(server: PluginServerContext) {
   // A host RPC may still resolve after a settings change or shutdown. Invalidate
   // both the proxy rewrite and the explicit Codex fallback for those opens.
   const pending = new Set<{ agentId: string; cancel: () => void }>();
+  const installer = createBiliInstaller(registration, manager, () => pending.size > 0);
   const cancelOpens = (agentId?: string) => {
     for (const open of pending) {
       if (agentId === undefined || agentId === open.agentId) {
@@ -36,6 +39,7 @@ export default function contribute(server: PluginServerContext) {
   };
   const unsubscribe = registration.subscribe((state) => {
     updated = true;
+    installer.settingsChanged();
     cancelOpens();
     return apply(state);
   });
@@ -133,6 +137,7 @@ export default function contribute(server: PluginServerContext) {
     routes.delete(agent.id);
   });
 
+  server.handle(biliInstallRpc, installer.handle);
   server.handle(sessionRpc, async ({ agentId, enabled }, { paseo }) => {
     const handle = paseo.agents.ref(agentId);
     const snapshot = await handle.refresh();
@@ -180,6 +185,6 @@ export default function contribute(server: PluginServerContext) {
     cancelOpens();
     removeHook();
     removeClose();
-    await Promise.all([unsubscribe(), manager.dispose()]);
+    await Promise.all([unsubscribe(), installer.dispose(), manager.dispose()]);
   };
 }
