@@ -127,6 +127,14 @@ function hasIndentedCode(body: string): boolean {
   return false;
 }
 
+// parseCompression already validated every protected group, including any
+// historical anchor. Only warnings, media loss and unsafe skips bar a follow-up.
+function allowsCompressionFollowup(notice: CompressionNotice): boolean {
+  return Boolean(notice.foldedAt && !notice.noop && !notice.hasOtherWarnings
+    && !notice.mediaCounts.length
+    && !notice.skippedRanges?.some(skip => skip.reason !== "protected" && skip.reason !== "consumed"));
+}
+
 function isBody(
   markdown: string,
   previous: CompressionNotice | undefined,
@@ -138,8 +146,8 @@ function isBody(
   const compact = position !== "leading" && /^---\r?\n(\S[^\r\n]*)$/.exec(trimmed);
   const body = compact ? compact[1] : trimmed;
   if (!body || /^[ \t]/.test(body) || unsafeMarkdown(body, position)) return false;
-  // This is already outside a validated private search. An open Markdown
-  // span or a half-typed heading must not expose the previous query.
+  // The receipt is already complete. Keep a partial span in the separate
+  // Markdown item so it cannot expose a private query or historical quote.
   if (position === "growing") return true;
   if (compact && !sentenceEnd.test(body)) return false;
   if (body.startsWith("--")) {
@@ -161,13 +169,12 @@ function isBody(
     // Reuse list, indentation and warning checks for legacy mixed cards
     // occurring inside a longer sequence.
     if (parseCompressionBeforeMarkdown(previous.raw + markdown)) return true;
-    if (previous.mediaCounts.length
-      || previous.skippedRanges?.some(skip => skip.reason !== "protected" && skip.reason !== "consumed")) return false;
+    if (!allowsCompressionFollowup(previous)) return false;
     // A colon can introduce a separate Markdown paragraph. Keep ambiguous
     // compact lists and incomplete sections with the stricter legacy parser.
     const intro = /^[\p{L}\p{N}][^\r\n]*[:：][ \t]*(?=\r?\n)/u.exec(visible);
     if (intro) {
-      if (!previous.protectedGroups && isCompressionFollowupMarkdown(markdown)) return true;
+      if (isCompressionFollowupMarkdown(markdown)) return true;
       const rest = visible.slice(intro[0].length);
       if (/\bdiagnostic\b/i.test(intro[0])) return false;
       if (!paragraphBreak.test(rest) && !/^\r?\n\|[^\r\n]*\|\r?\n\|[ \t:|-]+\|/.test(rest)) return false;
@@ -185,13 +192,14 @@ function isBody(
     || sentenceEnd.test(last);
 }
 
-function isSafeConsumedCompression(notice: CompressionNotice | undefined): boolean {
-  return Boolean(
-    notice && !notice.noop && notice.foldedAt && !notice.hasOtherWarnings
-    && !notice.mediaCounts.length && !notice.protectedGroups
-    && notice.skippedRanges?.some(skip => skip.reason === "consumed")
-    && notice.skippedRanges.every(skip => skip.reason === "consumed" || skip.reason === "protected"),
-  );
+function allowsGrowingFollowup(notice: CompressionNotice | undefined, tail: string): boolean {
+  if (!notice || !allowsCompressionFollowup(notice)) return false;
+  if (!notice.protectedGroups) return Boolean(notice.skippedRanges?.some(skip => skip.reason === "consumed"));
+  // A new block after a separate closing sentence needs full validation.
+  const closing = /\r?\n[ \t]*\r?\n(\p{L}[^\r\n]*)\r?\n[ \t]*\r?\n/u.exec(tail);
+  if (closing && sentenceEnd.test(closing[1].trimEnd())) return false;
+  // Keep headings and quotations strict while the report grows.
+  return !tail.trimStart().startsWith("#") && !/^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?>/m.test(tail);
 }
 
 function markdownItem(markdown: string): PluginTimelineItem {
@@ -304,7 +312,7 @@ export function parseAcpNoticeItems(
   if (!lastRaw) return;
   const tail = text.slice(cursor, unverified);
   const hasTail = Boolean(tail.trim());
-  const growing = phase === "streaming" && (privateSearch || isSafeConsumedCompression(previous));
+  const growing = phase === "streaming" && (privateSearch || allowsGrowingFollowup(previous, tail));
   if (hasTail && !isBody(tail, previous, growing ? "growing" : "trailing")) return;
   if (unverified < text.length || hasTail) {
     items.push(markdownItem(text.slice(cursor)));

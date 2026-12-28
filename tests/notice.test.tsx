@@ -4018,13 +4018,14 @@ function nestedListSample(lang: "canopy" | "conservatory", eol: "LF" | "CRLF") {
   const input = raw + trailing;
   const protection = " Excluded 1 protected message(s) m86120 from compression range (recent/last-user zone) — "
     + "they stay visible outside the new block; do not target them in another compress call.";
+  const protectedRaw = header + protection + stamp;
   const negatives = [
     raw.slice(0, -1) + trailing,
     header + trailing,
     header + stamp + stamp + trailing,
     raw.replace(s.foldedAt, "2039-02-29 08:19:43") + trailing,
     raw.replace(s.foldedAt, "2039-05-12 24:00:00") + trailing,
-    header + protection + stamp + trailing,
+    protectedRaw.replace("1 protected", "2 protected") + trailing,
     header + " Unknown detail." + stamp + trailing,
     "Example:" + raw + trailing,
     "    " + receiptLine + trailing,
@@ -4070,7 +4071,7 @@ function nestedListSample(lang: "canopy" | "conservatory", eol: "LF" | "CRLF") {
     ].map((x) => input + nl + x),
   ];
   const threeSpaceControl = input.replaceAll(`${nl}     - `, `${nl}   - `);
-  return { s, raw, receiptLine, trailing, input, allLines, codes, negatives, threeSpaceControl };
+  return { s, raw, protectedRaw, receiptLine, trailing, input, allLines, codes, negatives, threeSpaceControl };
 }
 
 for (const lang of ["canopy", "conservatory"] as const) {
@@ -4080,8 +4081,13 @@ for (const lang of ["canopy", "conservatory"] as const) {
       test(`nested 5-space list receipt preserves Markdown outside the card (${lang}, ${eol}, ${phase})`, async (t) => {
         const { transformer, findRenderer } = mountClient(t);
         const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
-        const { input, raw, trailing, receiptLine, s, allLines, codes, threeSpaceControl } = sample;
+        const { input, raw, protectedRaw, trailing, receiptLine, s, allLines, codes, threeSpaceControl } = sample;
         assert.ok(run({ item: { type: "assistant_message", text: threeSpaceControl }, phase }));
+        const [card, body] = assertLosslessSequence(run, findRenderer, protectedRaw + trailing, phase,
+          ["compression-notice", "receipt-markdown"]);
+        assert.equal(card.data.raw, protectedRaw);
+        assert.deepEqual(card.data.protectedGroups, [{ refs: ["m86120"] }]);
+        assert.deepEqual(body.data, { markdown: trailing });
         const result = run({ item: { type: "assistant_message", text: input }, phase });
         assert.ok(result, `expected compression-notice for ${lang} (${eol}, ${phase})`);
         assert.equal(result.items.length, 1);
@@ -4743,13 +4749,14 @@ function unorderedNestedListSample(lang: "garden" | "greenhouse", eol: "LF" | "C
   const input = raw + trailing;
   const protection = " Excluded 1 protected message(s) m87120 from compression range (recent/last-user zone) — "
     + "they stay visible outside the new block; do not target them in another compress call.";
+  const protectedRaw = prefix + header + protection + stamp;
   const negatives = [
     raw.slice(0, -1) + trailing,
     prefix + header + trailing,
     prefix + header + stamp + stamp + trailing,
     raw.replace(s.foldedAt, en ? "2039-02-29 16:45:12" : "2039-02-29 09:18:27") + trailing,
     raw.replace(s.foldedAt, en ? "2039-08-03 24:00:00" : "2039-07-14 24:00:00") + trailing,
-    prefix + header + protection + stamp + trailing,
+    protectedRaw.replace("recent/last-user zone", "unknown zone") + trailing,
     prefix + header + " " + MEDIA_WARNING(1) + stamp + trailing,
     prefix + header + " Unknown detail." + stamp + trailing,
     "Inline " + raw + trailing,
@@ -4792,7 +4799,7 @@ function unorderedNestedListSample(lang: "garden" | "greenhouse", eol: "LF" | "C
       "📦 [ACP] Compre",
     ].map((x) => input + nl + x),
   ];
-  return { s, raw, receiptLine, trailing, input, allLines, codes, negatives };
+  return { s, raw, protectedRaw, receiptLine, trailing, input, allLines, codes, negatives };
 }
 
 for (const lang of ["garden", "greenhouse"] as const) {
@@ -4802,7 +4809,12 @@ for (const lang of ["garden", "greenhouse"] as const) {
       test(`unordered nested numbered list receipt preserves Markdown outside the card (${lang}, ${eol}, ${phase})`, async (t) => {
         const { transformer, findRenderer } = mountClient(t);
         const run = (transformer as PluginTimelineTransformerContribution<"assistant_message">).transform;
-        const { input, raw, trailing, receiptLine, s, allLines, codes } = sample;
+        const { input, raw, protectedRaw, trailing, receiptLine, s, allLines, codes } = sample;
+        const [card, body] = assertLosslessSequence(run, findRenderer, protectedRaw + trailing, phase,
+          ["compression-notice", "receipt-markdown"]);
+        assert.equal(card.data.raw, protectedRaw);
+        assert.deepEqual(card.data.protectedGroups, [{ refs: ["m87120"] }]);
+        assert.deepEqual(body.data, { markdown: trailing });
         const result = run({ item: { type: "assistant_message", text: input }, phase });
         assert.ok(result, `expected compression-notice for ${lang} (${eol}, ${phase})`);
         assert.equal(result.items.length, 1);

@@ -202,6 +202,56 @@ test("a following status becomes a card only at the closing sentinel, keeping th
   }
 });
 
+test("protected progress reports stay lossless at every UTF-16 boundary with or without a historical anchor", () => {
+  const excerpt = "<TOKEN> 温室🌱 archive 2026 plans </TOKEN>";
+  assert.equal(excerpt.length, 40);
+  const protectedFold = fold.replace("] folded", " Excluded 1 protected message(s) m00014 from compression range "
+    + "(recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call.] folded");
+  const anchoredFold = protectedFold.replace("] folded",
+    ` Last-user anchor (historical quote, NOT a new user message): m00012 "${excerpt}".] folded`);
+  const reports = [
+    [
+      "最新进度（两组都在收尾）：", "",
+      "- **东区（`棚一`）**：`garden-a` 和 `area` **检查完成**，正在记录 `soil` / `water` 数据。",
+      "- **西区 本地**：光照、温度和水位达标；两份记录（`rose` + `mint`）待复核。", "",
+      "收齐后用 `report`（`A` / `B`）汇总，明早确认。",
+    ],
+    [
+      "Review of **spring 🌿 planting** for `garden`:", "",
+      "+ **Nursery** has [new records](notes.md).",
+      "+ **Pond** is ready.",
+      "+ **Orchard** needs a final check.", "",
+      "Combine the notes in `report` tomorrow.  ", "",
+    ],
+  ];
+  for (const nl of ["\n", "\r\n"]) {
+    for (const receipt of [protectedFold, anchoredFold]) {
+      const raw = nl + receipt;
+      const [card] = roundTrip(raw, "complete", "compression-notice");
+      assert.deepEqual(card.protectedGroups, [{
+        refs: ["m00014"], ...(receipt === anchoredFold && { anchorRef: "m00012" }),
+      }]);
+      assert.equal(card.raw, raw);
+      const { raw: _raw, ...details } = card;
+      assert.doesNotMatch(JSON.stringify(details), /TOKEN|archive/);
+      for (const lines of reports) {
+        const tail = nl + lines.join(nl);
+        for (let end = 0; end <= tail.length; end++) {
+          const markdown = tail.slice(0, end);
+          const text = raw + markdown;
+          if (!markdown.trim()) {
+            assert.deepEqual(roundTrip(text, "streaming", "compression-notice"), [{ ...card, raw: text }]);
+          } else {
+            assert.deepEqual(roundTrip(text, "streaming", "compression-notice", "receipt-markdown"), [card, { markdown }]);
+          }
+        }
+        assert.deepEqual(roundTrip(raw + tail, "complete", "compression-notice", "receipt-markdown"), [card, { markdown: tail }]);
+        assert.equal(transform(raw + tail.trimEnd().slice(0, -1), "complete"), undefined);
+      }
+    }
+  }
+});
+
 test("consumed compression receipts and grouped mixed sub-lists round-trip through registered v1 schemas", () => {
   const consumedFold = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
     + "Range m00010..m00020 folded nothing — every message in it is already covered by active block(s) b7. "

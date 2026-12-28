@@ -8,8 +8,11 @@ import { sampleFailure } from "./fixtures/failure.ts";
 import { sampleOverview } from "./fixtures/overview.ts";
 
 const compression = "📦 [ACP] Compressed m00001–m00020 → 1 block(s), ~120 tokens saved.] folded at 2032-06-18 14:27:53";
-const protectedReceipt = compression.replace("] folded", " Excluded 1 protected message(s) m00012 from compression range "
-  + "(recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call.] folded");
+const protection = "Excluded 1 protected message(s) m00012 from compression range "
+  + "(recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call.";
+const protectedReceipt = compression.replace("] folded", " " + protection + "] folded");
+const anchor = ' Last-user anchor (historical quote, NOT a new user message): m00010 "<PRIVATE> old note".';
+const anchoredReceipt = protectedReceipt.replace("] folded", anchor + "] folded");
 const noop = "📦 [ACP] Compression no-op: nothing was folded and nothing failed — every requested range was already folded "
   + "or protected. No eligible message ranges are available now; continue the task without compressing. "
   + "Recheck acp_status after the context changes. Continue your current task.";
@@ -406,11 +409,26 @@ test("rejects incomplete, forged and nested notices, diagnostics, examples, quot
       title + "\n" + blocks + " more", blocks + "\n[/acp-status]", title + "\n\n" + blocks,
       status.replace("0 visible", "1 visible") + "\n" + expand, blocks.replace("COMPRESSED", expand),
       "Example:\n" + expand + "\n" + secret, expand + "\n" + secret.slice(0, -2) + "\n" + empty,
-      ...["Extra trailing reply", "Warnings: incomplete.", "告警：连接失败。", "⚠ Timeout.", "[System Error] Busy.",
-        "Error: stopped.", "    code.", "> Quote.", "`basil`", "`basil` unfinished", "追加的 `code。", "**Open.",
-        "Failed to load.", "###", "- ", "## Warning: invalid.", "Broken [link](notes.md.",
+      ...["Warnings: incomplete.", "告警：连接失败。", "⚠ Timeout.", "[System Error] Busy.",
+        "Error: stopped.", "    code.", "> Quote.", "Failed to load.", "###", "## Warning: invalid.",
       ].map(tail => protectedReceipt + "\n" + tail),
     ]) assert.equal(parseAcpNoticeItems(invalid, phase), undefined, invalid);
+  }
+});
+
+test("keeps unfinished prose and Markdown outside a protected card only while streaming", () => {
+  const [card] = roundTrip(protectedReceipt, "complete");
+  for (const newline of endings) {
+    for (const fragment of [
+      "Extra trailing reply", "`basil`", "`basil` unfinished", "追加的 `code。", "**Open.", "- ", "Broken [link](notes.md.",
+    ]) {
+      const markdown = newline + fragment;
+      const text = protectedReceipt + markdown;
+      assert.equal(parseAcpNoticeItems(text, "complete"), undefined, fragment);
+      assert.deepEqual(roundTrip(text, "streaming"), [
+        card, { type: "plugin", kind: "receipt-markdown", version: 1, data: { markdown } },
+      ]);
+    }
   }
 });
 
@@ -451,6 +469,12 @@ const consumedSkipped = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 
 const consumedRefold = "📦 [ACP] Compressed m00010–m00020, m00022–m00029 → 1 block(s), ~5916 tokens saved. "
   + "Skipped range (m00010..m00020) — already compressed: blocked by b7 (not restored); "
   + "nothing to compress.] folded at 2032-06-18 09:30:10";
+const zoneSkip = "Range m00030..m00039 folded nothing — it lies entirely inside the protected zone (the last 5 messages "
+  + "and/or the most recent user message), which always stays visible. Nothing failed; do not resend this range. "
+  + "Session highest allocated ref is m00039 — target older ranges only.";
+const consumedAndProtected = consumedCovered
+  .replace("m00022–m00029 →", "m00022–m00029, m00030–m00039 →")
+  .replace("] folded", "; " + zoneSkip + "] folded");
 
 const groupedListBody = [
   "已完成 **春季方案 3（原生 `2.5×` / `2.625×` 测试）** 并检查 `garden`，进度（`ok`）：",
@@ -467,14 +491,46 @@ const groupedListBody = [
   "两组完成后继续复核（记录 A/C/D）。注意：保留 `日志`，明早验证。",
 ].join("\n");
 
-test("preserves consumed compression receipts before simple prose and grouped mixed-sublist Markdown", () => {
-  const zoneSkip = "Range m00030..m00039 folded nothing — it lies entirely inside the protected zone (the last 5 messages "
-    + "and/or the most recent user message), which always stays visible. Nothing failed; do not resend this range. "
-    + "Session highest allocated ref is m00039 — target older ranges only.";
-  const consumedAndProtected = consumedCovered
-    .replace("m00022–m00029 →", "m00022–m00029, m00030–m00039 →")
-    .replace("] folded", "; " + zoneSkip + "] folded");
+test("keeps validated protected groups alongside prose, flat and nested lists, and consumed or protected skips", () => {
+  const mixed = consumedAndProtected.replace("] folded", "; " + protection.replace("m00012", "m00027") + "] folded");
+  for (const newline of endings) {
+    for (const receipt of [protectedReceipt, anchoredReceipt, mixed]) {
+      const raw = newline + receipt;
+      const [card] = roundTrip(raw, "complete");
+      const parsed = compressionSchema.parse(card.data);
+      assert.deepEqual(parsed.protectedGroups, [{
+        refs: [receipt === mixed ? "m00027" : "m00012"],
+        ...(receipt === anchoredReceipt && { anchorRef: "m00010" }),
+      }]);
+      if (receipt === mixed) assert.deepEqual(parsed.skippedRanges, [
+        { range: "m00010–m00020", reason: "consumed" },
+        { range: "m00030–m00039", reason: "protected" },
+      ]);
+      const tail = newline + groupedListBody.replaceAll("\n", newline);
+      for (let end = newline.length + 1; end <= tail.length; end++) {
+        const markdown = tail.slice(0, end);
+        const [fold, body] = roundTrip(raw + markdown, "streaming");
+        assert.deepEqual(fold, card);
+        assert.deepEqual(body.data, { markdown });
+      }
+      for (const report of [
+        "Garden review complete.",
+        "检查记录：\n- 清点种子。\n- 整理 `soil` 记录。",
+        "Garden updates:\n\n* **Seeds** ready\n* `west` checked\n\nReview the [report](notes.md).",
+        groupedListBody,
+      ]) {
+        const markdown = newline + report.replaceAll("\n", newline);
+        for (const phase of phases) {
+          assert.deepEqual(roundTrip(raw + markdown, phase), [
+            card, { type: "plugin", kind: "receipt-markdown", version: 1, data: { markdown } },
+          ]);
+        }
+      }
+    }
+  }
+});
 
+test("preserves consumed compression receipts before simple prose and grouped mixed-sublist Markdown", () => {
   for (const phase of phases) {
     for (const newline of endings) {
       for (const prefixCount of [0, 1, 3]) {
@@ -706,16 +762,40 @@ test("rejects malformed grouped lists, unsafe warnings, truncation, examples and
     for (const badReceipt of [overlapReceipt, deadReceipt, mediaReceipt, unknownWarning, errorWarning, truncatedCovered, untimestamped]) {
       for (const body of ["已完成核对。", groupedListBody]) {
         assert.equal(parseAcpNoticeItems("\n\n\n" + badReceipt + "\n" + body, phase), undefined, badReceipt);
+        const withAnchor = badReceipt.replace("tokens saved. ", "tokens saved. " + protection + anchor + "; ");
+        assert.equal(parseAcpNoticeItems(withAnchor + "\n" + body, phase), undefined, withAnchor);
       }
     }
+    for (const invalid of [
+      anchoredReceipt.slice(0, -1), anchoredReceipt.split("] folded")[0],
+      anchoredReceipt.replace("2032-06-18", "2032-02-31"), anchoredReceipt + "] folded at 2032-06-18 14:27:53",
+      anchoredReceipt.replace("m00010", "b1"), anchoredReceipt.replace("<PRIVATE> old note", "x".repeat(41)),
+      anchoredReceipt.replace('note".', "note"), anchoredReceipt.replace("1 protected", "2 protected"),
+      anchoredReceipt.replace("] folded", "; Unknown warning.] folded"),
+      "Example:\n" + anchoredReceipt, "> " + anchoredReceipt, "~~~\n" + anchoredReceipt,
+    ]) assert.equal(parseAcpNoticeItems(invalid + "\n" + groupedListBody, phase), undefined, invalid);
     for (const badBody of badBodies) {
       assert.equal(parseAcpNoticeItems("\n\n\n" + compression + "\n" + badBody, phase), undefined, badBody);
       if (phase === "complete") {
         assert.equal(parseAcpNoticeItems("\n\n\n" + consumedCovered + "\n" + badBody, phase), undefined, badBody);
+        assert.equal(parseAcpNoticeItems(protectedReceipt + "\n" + badBody, phase), undefined, badBody);
+        assert.equal(parseAcpNoticeItems(anchoredReceipt + "\n" + badBody, phase), undefined, badBody);
       }
     }
     for (const badBody of unsafeStreamingBodies) {
       assert.equal(parseAcpNoticeItems("\n\n\n" + consumedCovered + "\n" + badBody, phase), undefined, badBody);
+    }
+    for (const receipt of [protectedReceipt, anchoredReceipt]) {
+      for (const badBody of [
+        ...unsafeStreamingBodies,
+        groupedListBody.replace("  - 通过 `工具` 确认。", "  - > 引用内容"),
+        groupedListBody + "\n\n> Quoted reply.",
+        "###", "### **Unclosed", "### Warning: stopped.", "Failed to load.",
+      ]) {
+        for (const nl of endings) {
+          assert.equal(parseAcpNoticeItems(receipt + nl + badBody.replaceAll("\n", nl), phase), undefined, badBody);
+        }
+      }
     }
   }
   for (const badTail of ["已完成。\n\n1. **未完成", "已完成。\n\n3. ", "已完成。\n\n1. [记录](notes.md"]) {
