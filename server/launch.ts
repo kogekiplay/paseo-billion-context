@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginLaunchWrap } from "@getpaseo/plugin/server";
 import type { Settings } from "../shared/settings.ts";
+import { codexConfig } from "./codex-config.ts";
 import { windowsNode, windowsSpawn } from "./windows.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -19,21 +20,13 @@ async function readOptional(dir: string, file: string) {
   }
 }
 
-// Only the two top-level scalar keys used by the built-in Codex provider are
-// supported. Never copy a config file, its auth data, or its other MCP entries.
-function scalar(toml: string, key: string) {
-  const line = toml.split(/\r?\n/).find((s) => s.trimStart().startsWith(key)
-    && s.trimStart().slice(key.length).trimStart().startsWith("="));
-  if (!line) return;
-  const match = /^\s*(["'])([^"'\\]+)\1\s*(?:#.*)?$/.exec(line.slice(line.indexOf("=") + 1));
-  if (!match) throw new Error("Unsupported Codex configuration");
-  return match[2];
-}
-
 function rewrite(base: string, target: string) {
-  const url = new URL(target);
+  // A thrown URL constructor error includes the original input.
+  const url = URL.parse(target);
+  if (!url || !/^https?:\/\/[^/@]+(?:\/|$)/i.test(target)) throw new Error("Invalid endpoint");
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
-  if ((url.protocol !== "https:" && !(local && url.protocol === "http:"))
+  // The proxy itself is a loopback HTTP origin, possibly under another alias.
+  if ((url.protocol === "http:" && (!local || url.port === URL.parse(base)?.port))
       || url.port === "0" || url.username || url.password || /[?#\\\s]/.test(target)
       || url.pathname.includes("/bili/") || url.origin === base) {
     throw new Error("Unsupported or already proxied endpoint");
@@ -46,10 +39,10 @@ const nativeOrigins = {
   api: "https://api.openai.com/v1",
 };
 
-function codexArgs(target: string, disableMcp: boolean): PluginLaunchWrap {
+function codexArgs(target: string, disableMcp: boolean, key = "openai_base_url"): PluginLaunchWrap {
   // Append options to the complete app-server invocation. Pass the URL as
   // positional data, never as shell source.
-  const option = "openai_base_url=" + JSON.stringify(target);
+  const option = key + "=" + JSON.stringify(target);
   if (process.platform === "win32") return windowsWrap("codex", option, disableMcp);
   const script = 'option=$1; shift; exec "$@" -c "$option"'
     + (disableMcp ? " -c mcp_servers.bili.enabled=false" : "");
@@ -63,18 +56,12 @@ export function directCodex(upstream: keyof typeof nativeOrigins) {
 export function codexLaunch(
   base: string, env: Env, toml: string, upstream: Settings["codexUpstream"] = "configured",
 ): PluginLaunchWrap {
-  const root = toml.split(/^\s*\[/m, 1)[0];
-  if (/"""|'''/.test(root) || /^\s*["'](?:model_provider|openai_base_url)["']\s*=/m.test(root)) {
-    throw new Error("Ambiguous Codex configuration");
-  }
-  const provider = scalar(root, "model_provider");
-  if (provider && provider !== "openai") throw new Error("Custom Codex provider");
+  const config = codexConfig(toml, upstream === "configured");
   const target = upstream === "configured"
-    ? scalar(root, "openai_base_url") || env.OPENAI_BASE_URL
+    ? config.target || env.OPENAI_BASE_URL
       || (env.OPENAI_API_KEY ? nativeOrigins.api : nativeOrigins.chatgpt)
     : nativeOrigins[upstream];
-  const mcp = /^\s*\[mcp_servers\.bili\]\s*(?:#.*)?$/m.test(toml);
-  return codexArgs(rewrite(base, target), mcp);
+  return codexArgs(rewrite(base, target), config.disableMcp, config.key);
 }
 
 // The SDK can already supply --settings, for instance when it enables fast

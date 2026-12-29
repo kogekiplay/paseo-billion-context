@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, copyFile, readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { chmod, copyFile, mkdir, readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
@@ -311,6 +312,72 @@ test("configured Codex uses the original Magpie endpoint and leaves it untouched
   assert.equal(await offline.open(input), undefined);
   assert.equal(input.wrap, undefined);
   assert.equal(input.env.NO_PROXY, undefined);
+});
+
+async function strictCodexHook(t: TestContext) {
+  const { externalUrl, setHealthy } = await fixture(t);
+  const home = await mkdtemp(join(tmpdir(), "codex-hook-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const settings: Settings = {
+    ...DEFAULT_SETTINGS, mode: "external", externalUrl, codex: true, codexUpstream: "configured", failOpen: false,
+  };
+  const input = request({ provider: "codex", env: { CODEX_HOME: home } });
+  return { app: register(t, settings), settings, input, file: join(home, "config.toml"), setHealthy };
+}
+
+test("strict Codex hook distinguishes redacted launch errors, wrap conflicts and proxy failures", async t => {
+  const { app, input, file, settings, setHealthy } = await strictCodexHook(t);
+  const configError = {
+    message: "Billion Context cannot prepare the Codex launch configuration. Check read access and the selected provider's base URL.",
+  };
+  await mkdir(file);
+  await assert.rejects(app.open(input), configError);
+  await rm(file, { recursive: true });
+  await writeFile(file, 'openai_base_url = "http://127.0.0.1:8901/v1?secret=fixture-token"\n');
+  await assert.rejects(app.open(input), configError);
+  assert.equal((await app.status()).route, "failed");
+
+  const wrapped = request({ ...input, wrap: ["/private/fixture-wrapper", "fixture-token"] });
+  await assert.rejects(app.open(wrapped), {
+    message: "Billion Context cannot wrap Codex twice. Disable the other plugin wrapping the Codex launcher.",
+  });
+  assert.equal((await app.status()).route, "failed");
+  await app.configure({ ...settings, failOpen: true });
+  assert.equal(await app.open(input), undefined);
+  assert.equal(await app.open(wrapped), undefined);
+  assert.deepEqual(wrapped.wrap, ["/private/fixture-wrapper", "fixture-token"]);
+
+  setHealthy(false);
+  await app.configure(settings);
+  await assert.rejects(app.open(input), { message: "Billion Context is unavailable. Check the proxy settings." });
+  assert.equal((await app.status()).route, "failed");
+});
+
+test("strict Codex hook overrides only the selected custom provider base URL", async t => {
+  const { app, input, file, settings } = await strictCodexHook(t);
+  const config = [
+    'model_provider = "test_gateway"',
+    'openai_base_url = "http://127.0.0.1:8902/v1"',
+    "[model_providers.test_gateway]",
+    'name = "Test gateway"',
+    'base_url = "http://127.0.0.1:8901/v1"',
+    'wire_api = "responses"',
+    'experimental_bearer_token = "fixture-token"',
+    'http_headers = { "X-Fixture" = "fixture-header" }',
+  ].join("\n");
+  await writeFile(file, config);
+  const result = await app.open(input);
+  assert.ok(result?.wrap);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-token|fixture-header|X-Fixture/);
+  const [command, ...prefix] = result.wrap;
+  const output = execFileSync(command, [
+    ...prefix, process.execPath, "-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", "app-server",
+  ], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(output), [
+    "app-server", "-c", 'model_providers.test_gateway.base_url="' + settings.externalUrl + '/bili/http://127.0.0.1:8901/v1"',
+  ]);
+  assert.equal(await readFile(file, "utf8"), config);
+  assert.equal((await app.status()).route, "injected");
 });
 
 for (const change of ["settings", "agent close", "plugin disposal"]) {

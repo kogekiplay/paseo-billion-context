@@ -65,6 +65,7 @@ export default function contribute(server: PluginServerContext) {
     // Cancellation can coincide with replacing the settings. Keep the policy
     // in effect for the pending open even if its provider is now disabled.
     let failClosed = required();
+    let strictError = "Billion Context is unavailable. Check the proxy settings.";
     const open = {
       agentId: request.agentId,
       cancel: () => {
@@ -98,11 +99,22 @@ export default function contribute(server: PluginServerContext) {
       const { baseUrl } = route;
       const result = inject(request, adapter, baseUrl, selected, providerEnv);
       if (adapter.cli) {
-        if (request.wrap) throw new Error("Another plugin already wraps this launcher");
-        const env = { ...process.env, ...(providerEnv as NodeJS.ProcessEnv), ...request.env };
-        const wrap = await Promise.race([cliLaunch(request.provider, baseUrl, env, selected.codexUpstream), deadline]);
-        checkCurrent();
-        result.wrap = wrap;
+        try {
+          if (request.wrap) throw new Error("Another plugin already wraps this launcher");
+          const env = { ...process.env, ...(providerEnv as NodeJS.ProcessEnv), ...request.env };
+          const wrap = await Promise.race([cliLaunch(request.provider, baseUrl, env, selected.codexUpstream), deadline]);
+          checkCurrent();
+          result.wrap = wrap;
+        } catch (error) {
+          if (failClosed && request.provider === "codex" && route.isCurrent()) {
+            // The same race can reject on timeout, cancellation or a settings change.
+            checkCurrent();
+            strictError = request.wrap
+              ? "Billion Context cannot wrap Codex twice. Disable the other plugin wrapping the Codex launcher."
+              : "Billion Context cannot prepare the Codex launch configuration. Check read access and the selected provider's base URL.";
+          }
+          throw error;
+        }
       }
       if (!route.isCurrent()) throw new Error("Proxy configuration changed");
       checkCurrent();
@@ -111,7 +123,7 @@ export default function contribute(server: PluginServerContext) {
     } catch {
       const active = pending.has(open) && !closed && enabledFor(request, settings);
       if (active) routes.set(request.agentId, "failed");
-      if (failClosed || required()) throw new Error("Billion Context is unavailable. Check the proxy settings.");
+      if (failClosed || required()) throw new Error(strictError);
       if (!active || expired()) return;
       if (request.provider === "codex" && settings.codexUpstream !== "configured" && !request.wrap) {
         // Explicit native routing must not silently fall back to a configured

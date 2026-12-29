@@ -53,10 +53,14 @@ The standalone `acp_status` view of uncompressed ranges folds into one line. Exp
 ### Provider routing
 
 - **Antigravity** uses `CLOUD_CODE_URL` with the original `agy acp` command and version check.
-- **Codex** gets a per-process `-c openai_base_url=…` argument for the built-in OpenAI provider. Select **ChatGPT** for subscription login, **OpenAI API** for API keys or **Use Codex settings** to preserve an existing gateway. Custom `model_provider` configurations are unsupported.
+- **Codex** gets a per-process `-c openai_base_url=…` argument for the built-in OpenAI provider. Select **ChatGPT** for subscription login, **OpenAI API** for API keys or **Use Codex settings** to preserve an existing gateway.
 - **Claude Code** uses the Anthropic Messages endpoint in user settings or `ANTHROPIC_BASE_URL`, defaulting to Anthropic. The launcher merges the endpoint with inline SDK settings. A separately supplied settings file or inline endpoint takes precedence. Bedrock, Vertex and Foundry are unsupported.
 
 Codex model discovery stays separate from routing. The plugin leaves login credentials, `config.toml` and `model_catalog_json` untouched. For example, Magpie can manage the list while requests go through bili to ChatGPT. Gateway-only aliases may be unavailable at the official upstream. When a standard `[mcp_servers.bili]` block exists, routed app servers temporarily disable that entry to avoid duplicate tools. Standalone Codex keeps its original MCP settings.
+
+**Custom Codex providers** require **Use Codex settings**. The top-level `model_provider` ID can contain ASCII letters, digits, underscores and hyphens. The plugin matches exactly one `[model_providers.<id>]` table by case and uses its `base_url`, ignoring the top-level `openai_base_url` and gateway environment variables. The table must specify `wire_api = "responses"` and an HTTPS or loopback HTTP URL. The only endpoint override for this `app-server` invocation is `-c model_providers.<id>.base_url="http://127.0.0.1:<port>/bili/<original-endpoint>"`. Codex reads headers and tokens from its configuration, keeping them out of command-line arguments.
+
+Custom routing supports simple single-line settings. An active profile, multiline strings, a missing or duplicate table or routing field, an unsafe URL, an unsupported protocol or an explicit native upstream selection causes injection to fail. **Continue if unavailable** controls whether the session can still open.
 
 Confirm the session's metrics after its first request. Authentication, quota and balance are still enforced by the upstream.
 

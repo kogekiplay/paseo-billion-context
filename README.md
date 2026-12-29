@@ -20,7 +20,7 @@
 
 **Windows 需插件 0.2.8 或更高版本。** 在 Windows 11、Paseo 0.21.5 和 Node.js 26.13 上已实测托管代理启动、插件重载后旧进程退出且仅保留一个实例、Codex `app-server` 握手和 Claude Code 参数透传。另用真实 `codex.exe` 连接本地模拟上游，验证了工具注入和回复流程。未在 Windows 上验证真实模型回答或 `agy`。Windows 不保证通过 POSIX 信号优雅退出。
 
-Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次启用 Codex 时，若使用自定义中转，上游请选择「跟随配置」。保留现有登录凭据和 API 密钥，无需改写。
+Codex 和 Claude Code 默认关闭，请在插件设置中按需开启。首次启用 Codex 时，若使用自定义中转，上游请选择「沿用 Codex 设置」。保留现有登录凭据和 API 密钥，无需改写。
 
 插件可直接启动原生 `.exe`，也可解析标准 npm 启动脚本对应的入口。自定义脚本可能启动失败，不保证自动回退。自动代理检测在各平台读取环境变量，仅在 macOS 额外读取系统代理设置。
 
@@ -59,12 +59,16 @@ paseo plugin install git:kogekiplay/paseo-billion-context
 | 会话 | 代理如何接入 |
 | --- | --- |
 | Antigravity | 启动时注入 `CLOUD_CODE_URL`，保留版本检查和 `agy acp` 参数。默认上游是 Google Cloud Code。 |
-| Codex | 在本次 `app-server` 调用中追加 `-c openai_base_url=…`。订阅登录可选 ChatGPT，密钥登录可选 OpenAI API。选择「沿用 Codex 设置」可保留已有网关。 |
+| Codex | 内置 OpenAI provider 通过 `-c openai_base_url=…` 指定本次启动的地址。订阅登录可选 ChatGPT，密钥登录可选 OpenAI API。使用已有网关时选择「沿用 Codex 设置」。 |
 | Claude Code | 从用户设置或环境读取 `ANTHROPIC_BASE_URL`，默认使用 Anthropic。用进程级 `--settings` 合并地址，并保留 SDK 的其他内联设置。 |
 
 **Codex 模型列表和请求地址相互独立。** 插件不编辑 `config.toml`、登录凭据或 `model_catalog_json`。例如，仍可让 Magpie 管理模型列表，同时将请求经 bili 发给 ChatGPT。网关独有的模型别名可能无法在官方上游调用。检测到标准 `[mcp_servers.bili]` 时，仅对本次受管启动临时禁用它，避免代理和 MCP 重复提供工具。终端里的独立 Codex 不受影响。
 
-Codex 适配内置 OpenAI provider 和常规顶层配置，不替换自定义 `model_provider`。Claude Code 适配 Anthropic Messages 协议，不接管 Bedrock、Vertex 或 Foundry。已有启动包装器冲突时遵循故障放行策略。若调用者单独指定 Claude 设置文件或内联上游，保留原启动方式。完成一次请求后在面板核对实际统计。上游鉴权、配额和余额仍由原服务管理。
+**自定义 Codex provider** 仅支持「沿用 Codex 设置」。顶层 `model_provider` 指定的 ID 可包含英文字母、数字、下划线和短横线。插件按大小写精确匹配唯一的 `[model_providers.<id>]`，优先使用该表的 `base_url`，忽略顶层 `openai_base_url` 和环境变量中的网关。该表须显式设置 `wire_api = "responses"`，地址须为 HTTPS 或回环 HTTP。插件仅对本次 `app-server` 调用追加地址覆盖 `-c model_providers.<id>.base_url="http://127.0.0.1:<port>/bili/<原端点>"`。Codex 继续从原配置读取请求头和令牌，启动参数中不含这些字段。
+
+自定义路由仅识别常规单行配置。启用 profile、使用多行字符串、所选表或路由字段缺失或重复、地址不安全、协议不受支持，或显式选择官方上游时，插件会拒绝注入并按「故障时放行」设置处理。
+
+Claude Code 适配 Anthropic Messages 协议，不接管 Bedrock、Vertex 或 Foundry。已有启动包装器冲突时遵循故障放行策略。若调用者单独指定 Claude 设置文件或内联上游，保留原启动方式。完成一次请求后在面板核对实际统计。上游鉴权、配额和余额仍由原服务管理。
 
 ### 从静态环境变量迁移
 
